@@ -16,8 +16,10 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
+      - run: npm test
       - run: npm run publish:update
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_OWNER: ekydest
           GH_REPO: kids-ville-cbt
+          CLOUD_API_URL: ${{ vars.CLOUD_API_URL }}

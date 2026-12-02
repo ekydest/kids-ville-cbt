@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' http://localhost:4173 https://cbt.school.local">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https:">
   <title>Kids-Ville Academy | CBT</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -11,10 +11,11 @@
   <div id="app">
     <header class="topbar">
       <div class="brand-mark">K</div>
-      <div><strong>KIDS-VILLE ACADEMY</strong><small>COMPUTER-BASED TESTING SYSTEM</small></div>
+      <div><strong>KIDS-VILLE ACADEMY</strong><small>CLOUD CLIENT · EXAMINATION SYSTEM</small></div>
       <nav id="topNav" class="top-nav hidden" aria-label="Main navigation"></nav>
       <div class="top-spacer"></div>
-      <span id="connection" class="connection">Connecting...</span>
+      <span id="connection" class="connection" aria-live="polite">Connecting</span>
+      <span id="syncStatus" class="connection sync-status hidden" aria-live="polite"></span>
       <button id="logoutBtn" class="btn btn-outline hidden">Log out</button>
     </header>
     <main id="main" class="main">
@@ -36,25 +37,19 @@
             </div>
             <div id="staffLoginFields" class="hidden">
               <label>Username<input id="username" autocomplete="username" disabled placeholder="Enter your username"></label>
-              <label>Password<input id="password" type="password" autocomplete="current-password" disabled placeholder="Enter your password"></label>
             </div>
+            <label>Password<input id="password" type="password" autocomplete="current-password" required placeholder="Enter your password"></label>
             <button class="btn btn-primary full" type="submit">Sign in</button>
             <p id="loginError" class="error"></p>
           </form>
           <section id="connectionSettingsArea" class="connection-settings hidden">
             <p id="deploymentSummary" class="muted"></p>
-            <button id="showConnectionSettings" class="btn btn-outline full" type="button">School server connection</button>
+            <button id="showConnectionSettings" class="btn btn-outline full" type="button">Client mode · cloud connection</button>
             <form id="deploymentForm" class="hidden">
-              <label>Setup mode
-                <select id="deploymentMode">
-                  <option value="host">This computer hosts school data</option>
-                  <option value="client">Connect to the school's host computer</option>
-                </select>
+              <label>Public cloud API address
+                <input id="deploymentServerUrl" type="url" placeholder="https://your-cloud-api.example.com">
               </label>
-              <label id="deploymentServerUrlField">Secure school server address
-                <input id="deploymentServerUrl" type="url" value="https://cbt.school.local" placeholder="https://cbt.school.local">
-              </label>
-              <p class="muted">Use the same secure host address on every client. Host mode keeps this computer's existing database; client mode uses the host's records.</p>
+              <p class="muted">Enter the public HTTPS address supplied by your cloud API host. Every computer, including the host workstation, connects directly to the same cloud service.</p>
               <button class="btn btn-primary full" type="submit">Save and restart</button>
               <p id="deploymentError" class="error"></p>
             </form>
@@ -68,6 +63,18 @@
       </section>
     </main>
     <div id="toast" class="toast hidden"></div>
+    <dialog id="passwordResetDialog">
+      <form id="passwordResetForm">
+        <h2>Set account password</h2>
+        <p id="passwordResetUser" class="muted"></p>
+        <label>New password<input id="passwordResetValue" type="password" minlength="8" autocomplete="new-password" required></label>
+        <div class="actions">
+          <button id="cancelPasswordReset" class="btn btn-outline" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">Save password</button>
+        </div>
+        <p id="passwordResetError" class="error"></p>
+      </form>
+    </dialog>
   </div>
   <script src="/app.js"></script>
 </body>

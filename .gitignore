@@ -2,5 +2,9 @@ node_modules/
 release/
 data/
 .env
+.env.*
+!.env.example
 *.log
 npm-install-log.txt
+*.dump
+*.dump.gz

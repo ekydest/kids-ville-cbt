@@ -7,42 +7,315 @@ let activeExam = null;
 let timerInterval = null;
 let currentQuestionIndex = 0;
 let focusWarnings = 0;
-let apiBaseUrl = window.location.origin;
+let apiBaseUrl = window.location.protocol === "https:" ? window.location.origin : "";
 let deploymentError = "";
 let deploymentReady = Promise.resolve();
+let cloudConnected = false;
+let pendingOperationsCount = 0;
+let connectionMonitor;
+let checkingConnection = false;
+let restoringSession = false;
+let timerDeadlineMs = 0;
+let timerStartedAt = 0;
+let submissionSuccessUntil = 0;
+let scheduleRefreshInterval;
+let refreshingSchedule = false;
+let flushPromise = null;
+let flushAgain = false;
+let flushBlocked = false;
+let submissionQueued = false;
+let submittingAttempt = false;
+let submissionStorageFailed = false;
+
+function setConnectionStatus(status) {
+  const indicator = $("connection");
+  if (!indicator) return;
+  indicator.textContent = status;
+  indicator.dataset.state = status.toLowerCase().replace(/\s+/g, "-");
+  indicator.title = status;
+}
+
+function setSubmissionStatus(status) {
+  const indicator = $("syncStatus");
+  if (!indicator) return;
+  const shownStatus = !status && performance.now() < submissionSuccessUntil
+    ? "Submission successful"
+    : status;
+  indicator.textContent = shownStatus;
+  indicator.dataset.state = shownStatus.toLowerCase().replace(/\s+/g, "-");
+  indicator.classList.toggle("hidden",!shownStatus);
+  indicator.title = pendingOperationsCount && !cloudConnected
+    ? `${pendingOperationsCount} response operation(s) are encrypted locally and awaiting the cloud connection.`
+    : shownStatus;
+}
+
+function setCloudConnected(connected) {
+  cloudConnected = connected;
+  if (!connected) {
+    setConnectionStatus("Connection lost");
+  } else if (pendingOperationsCount) {
+    setConnectionStatus("Connected");
+    setSubmissionStatus("Submission pending");
+  } else {
+    setConnectionStatus("Connected");
+  }
+}
 
 if (window.kidsvilleDesktop?.getDeploymentConfig) {
   $("connectionSettingsArea").classList.remove("hidden");
   deploymentReady = window.kidsvilleDesktop.getDeploymentConfig().then(config => {
     if (config?.error) throw new Error(config.error);
-    apiBaseUrl = config.serverUrl;
-    $("connection").textContent = config.mode === "client" ? "School server" : "This computer hosts data";
-    $("deploymentMode").value = config.mode;
-    $("deploymentServerUrl").value = config.serverUrl === "http://localhost:4173" ? "https://cbt.school.local" : config.serverUrl;
-    $("deploymentSummary").textContent = config.mode === "client"
-      ? `Connected to ${config.serverUrl}`
-      : "This computer stores the school database. Keep it running for other computers.";
-    syncDeploymentFields();
+    apiBaseUrl = config.serverUrl || "";
+    setConnectionStatus(apiBaseUrl ? "Connecting" : "Connection lost");
+    $("deploymentServerUrl").value = apiBaseUrl;
+    $("deploymentSummary").textContent = apiBaseUrl
+      ? `Using cloud API: ${apiBaseUrl}`
+      : "Client mode: configure the public HTTPS cloud API address before signing in.";
   }).catch(error => {
     deploymentError = error.message || "Could not load connection settings.";
-    $("connection").textContent = "Connection settings unavailable";
+    setConnectionStatus("Connection lost");
   });
 }
+window.addEventListener("online",()=>{
+  setConnectionStatus("Connecting");
+  window.kidsvilleDesktop?.notifyOnline();
+  void checkCloudConnection();
+});
+window.addEventListener("offline",()=>setCloudConnected(false));
 
 async function api(url, options={}) {
   await deploymentReady;
   if (deploymentError) throw new Error(deploymentError);
+  if (!apiBaseUrl) throw new Error("Configure the public HTTPS cloud API address before signing in.");
   const headers = { "Content-Type":"application/json", ...(options.headers||{}) };
   if(token) headers.Authorization = `Bearer ${token}`;
   let response;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(),15000);
   try {
-    response = await fetch(new URL(url,apiBaseUrl),{...options,headers});
-  } catch (_) {
-    throw new Error(`Cannot reach the school server at ${apiBaseUrl}. Check the host computer, network and HTTPS certificate.`);
+    response = await fetch(new URL(url,apiBaseUrl),{
+      ...options,
+      headers,
+      signal:options.signal||controller.signal
+    });
+  } catch (error) {
+    setCloudConnected(false);
+    const networkError = new Error(`Cannot reach the cloud API at ${apiBaseUrl}. Check the internet connection and service status.`);
+    networkError.networkError = true;
+    throw networkError;
+  } finally {
+    clearTimeout(timeout);
   }
+  setCloudConnected(true);
   const data = response.headers.get("content-type")?.includes("application/json") ? await response.json() : await response.text();
-  if(!response.ok) throw new Error(data.error || "Request failed.");
+  if(!response.ok) {
+    const requestError = new Error(data.error || "Request failed.");
+    requestError.status = response.status;
+    throw requestError;
+  }
   return data;
+}
+
+async function getExamOutbox() {
+  if (!window.kidsvilleDesktop?.getExamOutbox || !currentUser) return [];
+  const result = await window.kidsvilleDesktop.getExamOutbox(currentUser.id);
+  if (result?.error) throw new Error(result.error);
+  return result.operations || [];
+}
+
+async function updatePendingOperationCount() {
+  try {
+    pendingOperationsCount = (await getExamOutbox()).length;
+    setConnectionStatus(cloudConnected ? "Connected" : "Connection lost");
+    setSubmissionStatus(pendingOperationsCount ? "Submission pending" : "");
+  } catch (error) {
+    setConnectionStatus("Connection lost");
+    toast(error.message);
+  }
+}
+
+async function enqueueExamOperation(operation) {
+  if (!window.kidsvilleDesktop?.enqueueExamOperation || !currentUser) {
+    throw new Error("Secure response storage is available only in the installed client application.");
+  }
+  const result = await window.kidsvilleDesktop.enqueueExamOperation({
+    ...operation,
+    id: crypto.randomUUID(),
+    userId: currentUser.id
+  });
+  if (result?.error) throw new Error(result.error);
+  await updatePendingOperationCount();
+  setSubmissionStatus("Submission pending");
+  return result.id;
+}
+
+async function acknowledgeExamOperation(operationId) {
+  const result = await window.kidsvilleDesktop.acknowledgeExamOperation(currentUser.id, operationId);
+  if (result?.error) throw new Error(result.error);
+  await updatePendingOperationCount();
+}
+
+function showSubmissionSuccess(result) {
+  if (activeAttempt && Number(activeAttempt) !== Number(result.attempt_id)) return;
+  window.kidsvilleDesktop?.setExaminationActive(false, token);
+  activeAttempt = null;
+  submissionQueued = false;
+  submissionStorageFailed = false;
+  clearInterval(timerInterval);
+  $("logoutBtn").disabled = false;
+  $("content").innerHTML = panel("Examination submitted",`
+    <h2 class="success">Your examination has been submitted.</h2>
+    <p>Your score: <strong>${result.score}</strong></p>
+    <p class="muted">Your attempt is now closed. Contact your teacher for further information.</p>`,true);
+  if (!pendingOperationsCount) {
+    submissionSuccessUntil=performance.now()+4000;
+    setSubmissionStatus("Submission successful");
+    setTimeout(() => {
+      if (!pendingOperationsCount) setSubmissionStatus("");
+    },4000);
+  }
+}
+
+async function sendExamOperation(operation) {
+  if (operation.type === "answer") {
+    return api(`/api/attempts/${operation.attemptId}/answer`,{
+      method:"POST",
+      body:JSON.stringify({question_id:operation.questionId,selected_option:operation.selectedOption})
+    });
+  }
+  if (operation.type === "violation") {
+    const result = await api(`/api/attempts/${operation.attemptId}/violation`,{
+      method:"POST",
+      body:JSON.stringify({
+        event_type:operation.eventType,
+        details:operation.details,
+        operation_id:operation.id
+      })
+    });
+    if (result.terminated && result.result) showSubmissionSuccess({ ...result.result, attempt_id:operation.attemptId });
+    return result;
+  }
+  return api(`/api/attempts/${operation.attemptId}/submit`,{method:"POST",body:"{}"});
+}
+
+async function flushExamOutbox() {
+  if (!currentUser || currentUser.role !== "student" || !cloudConnected || flushBlocked) return;
+  if (flushPromise) {
+    flushAgain = true;
+    return flushPromise;
+  }
+  flushPromise = (async () => {
+    while (true) {
+      flushAgain = false;
+      const operations = await getExamOutbox();
+      pendingOperationsCount = operations.length;
+      if (!operations.length) {
+        if (flushAgain) continue;
+        setSubmissionStatus("");
+        break;
+      }
+      setSubmissionStatus("Submission pending");
+      const operation = operations[0];
+      let result;
+      try {
+        result = await sendExamOperation(operation);
+      } catch (error) {
+        if (error.networkError) setCloudConnected(false);
+        else if (error.status === 401) {
+          token = "";
+          currentUser = null;
+          sessionStorage.removeItem("kv_token");
+          showLogin();
+          $("loginError").textContent = "Your cloud session expired. Sign in again to sync the encrypted pending responses.";
+          flushBlocked = true;
+        } else if (error.status && error.status < 500) {
+          flushBlocked = true;
+          toast(`Response could not be accepted: ${error.message}. It remains encrypted on this computer.`);
+        }
+        setSubmissionStatus("Submission pending");
+        break;
+      }
+      await acknowledgeExamOperation(operation.id);
+      if (operation.type === "answer" && !pendingOperationsCount) {
+        submissionSuccessUntil=performance.now()+2500;
+        setSubmissionStatus("Submission successful");
+        setTimeout(() => {
+          if (!pendingOperationsCount) setSubmissionStatus("");
+        },2500);
+      }
+      if (operation.type === "submit") showSubmissionSuccess({ ...result, attempt_id:operation.attemptId });
+    }
+  })();
+  try {
+    await flushPromise;
+  } catch (error) {
+    setSubmissionStatus("Submission pending");
+    toast(`Pending response queue could not be processed: ${error.message}`);
+  } finally {
+    flushPromise = null;
+    if (flushAgain && cloudConnected) {
+      flushAgain = false;
+      void flushExamOutbox();
+    }
+  }
+}
+
+async function refreshActiveAttempt() {
+  if (!currentUser || currentUser.role !== "student" || !cloudConnected) return;
+  const result = await api("/api/attempts/active");
+  if (!result.attempt) {
+    if (activeAttempt) {
+      activeAttempt = null;
+      clearInterval(timerInterval);
+      $("logoutBtn").disabled = false;
+      window.kidsvilleDesktop?.setExaminationActive(false,token);
+      await loadDashboard();
+    }
+    return;
+  }
+  if (activeAttempt && Number(activeAttempt) === Number(result.attempt.attempt_id)) {
+    resetExamTimer(result.attempt.deadline_at,result.attempt.server_now);
+  }
+}
+
+async function checkCloudConnection() {
+  if (checkingConnection) return;
+  checkingConnection = true;
+  const wasConnected = cloudConnected;
+  try {
+    await deploymentReady;
+    if (!apiBaseUrl || navigator.onLine === false) throw new Error("Cloud API is unavailable.");
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(),5000);
+    let response;
+    try {
+      response = await fetch(new URL("/healthz",apiBaseUrl),{cache:"no-store",signal:controller.signal});
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (!response.ok) throw new Error("Cloud API health check failed.");
+    setCloudConnected(true);
+    if (!wasConnected) {
+      if (currentUser?.role === "student" && activeAttempt) {
+        await refreshActiveAttempt();
+      } else if (token && !currentUser) {
+        await restoreSession();
+      } else if (currentUser && $("dashboardView").classList.contains("hidden") === false) {
+        await loadDashboard();
+      }
+    }
+    if(currentUser&&pendingOperationsCount&&!flushBlocked)await flushExamOutbox();
+  } catch (_) {
+    setCloudConnected(false);
+  } finally {
+    checkingConnection = false;
+  }
+}
+
+function startConnectionMonitor() {
+  clearInterval(connectionMonitor);
+  void checkCloudConnection();
+  connectionMonitor = setInterval(checkCloudConnection,10000);
 }
 function toast(message) {
   $("toast").textContent=message; $("toast").classList.remove("hidden");
@@ -67,10 +340,13 @@ $("loginForm").addEventListener("submit",async e=>{
   e.preventDefault(); $("loginError").textContent="";
   try {
     const credentials=$("loginType").value==="student"
-      ?{student_id:$("studentLoginId").value.trim()}
+    ?{student_id:$("studentLoginId").value.trim(),password:$("password").value}
       :{username:$("username").value,password:$("password").value};
     const result=await api("/api/auth/login",{method:"POST",body:JSON.stringify(credentials)});
     token=result.token; currentUser=result.user; sessionStorage.setItem("kv_token",token);
+    flushBlocked=false;
+    await updatePendingOperationCount();
+    await flushExamOutbox();
     await loadDashboard();
   } catch(err) { $("loginError").textContent=err.message; }
 });
@@ -82,32 +358,36 @@ function updateLoginFields() {
   $("studentLoginId").required=isStudent;
   $("username").disabled=isStudent;
   $("username").required=!isStudent;
-  $("password").disabled=isStudent;
-  $("password").required=!isStudent;
+  $("password").disabled=false;
+  $("password").required=true;
 }
 $("loginType").addEventListener("change",updateLoginFields);
 updateLoginFields();
-function syncDeploymentFields() {
-  const isClient=$("deploymentMode").value==="client";
-  $("deploymentServerUrlField").classList.toggle("hidden",!isClient);
-  $("deploymentServerUrl").required=isClient;
-}
 if (window.kidsvilleDesktop?.getDeploymentConfig) {
   $("showConnectionSettings").addEventListener("click",()=>{
     $("deploymentForm").classList.toggle("hidden");
   });
-  $("deploymentMode").addEventListener("change",syncDeploymentFields);
+  $("deploymentServerUrl").required=true;
   $("deploymentForm").addEventListener("submit",async event=>{
     event.preventDefault();
     $("deploymentError").textContent="";
     const result=await window.kidsvilleDesktop.saveDeploymentConfig({
-      mode:$("deploymentMode").value,
       serverUrl:$("deploymentServerUrl").value.trim()
     });
     if(result?.error) $("deploymentError").textContent=result.error;
   });
 }
-$("logoutBtn").addEventListener("click",()=>{window.kidsvilleDesktop?.setExaminationActive(false,token);token="";currentUser=null;sessionStorage.removeItem("kv_token");showLogin();});
+$("logoutBtn").addEventListener("click",async()=>{
+  if(activeAttempt||submissionQueued||pendingOperationsCount){
+    toast("Finish the examination and sync all pending responses before logging out.");
+    return;
+  }
+  clearInterval(scheduleRefreshInterval);
+  try { await api("/api/auth/logout",{method:"POST",body:"{}"}); }
+  catch(err) { toast(err.message); }
+  window.kidsvilleDesktop?.setExaminationActive(false,token);
+  token="";currentUser=null;sessionStorage.removeItem("kv_token");showLogin();
+});
 async function loadDashboard() {
   showDashboard();
   $("stats").replaceChildren();
@@ -126,6 +406,32 @@ async function loadDashboard() {
   if(currentUser.role==="admin") await renderAdmin(classes,subjects,exams,sessions);
   else if(currentUser.role==="teacher") await renderTeacher(classes,subjects,exams,sessions);
   applyNavigationSection("all");
+}
+
+async function restoreSession() {
+  if (!token || restoringSession) return;
+  restoringSession = true;
+  try {
+    const me = await api("/api/me");
+    currentUser = me.user;
+    await updatePendingOperationCount();
+    await flushExamOutbox();
+    await loadDashboard();
+  } catch (error) {
+    if (error.status === 401) {
+      token = "";
+      currentUser = null;
+      sessionStorage.removeItem("kv_token");
+      showLogin();
+      $("loginError").textContent = error.message;
+    } else {
+      setCloudConnected(false);
+      showLogin();
+      $("loginError").textContent = "Connection lost. Reconnect to restore your cloud session; pending responses remain encrypted on this computer.";
+    }
+  } finally {
+    restoringSession = false;
+  }
 }
 function panel(title,body,wide=false) {
   const section=panelSection(title);
@@ -184,9 +490,9 @@ async function renderAdmin(classes,subjects,exams,sessions) {
     +panel("Create teacher or student",`<form id="userForm" class="form-grid">
       <label>Full name<input name="full_name" required></label>
       <label id="newUsernameField">Username<input name="username" autocomplete="off"></label>
-      <label id="newPasswordField">Password<input name="password" type="password" minlength="8" autocomplete="new-password"></label>
+      <label id="newPasswordField"><span id="newPasswordLabel">Initial password</span><input name="password" type="password" minlength="8" autocomplete="new-password" required></label>
       <label>Role<select id="newUserRole" name="role"><option value="teacher">Teacher</option><option value="student">Student</option></select></label>
-      <p id="studentIdNotice" class="muted full-span hidden">A unique student ID will be generated automatically. Students use this ID to sign in.</p>
+      <p id="studentIdNotice" class="muted full-span hidden">A unique student ID will be generated automatically. Give the student that ID and the initial password to sign in.</p>
       <label>Admission number<input name="admission_no"></label><label>Class<select id="newUserClass" name="class_id"><option value="">Select class</option>${classOptions}</select></label>
       <button class="btn btn-primary full-span">Create account</button></form>`)
     +panel("Assign teacher to class and subject",`<form id="assignForm" class="form-grid">
@@ -197,7 +503,7 @@ async function renderAdmin(classes,subjects,exams,sessions) {
     +bulkQuestionPanel(classes,subjects,exams,sessions)
     +studentIdPanel(classes,sessions)
     +(window.kidsvilleDesktop?updatePanel():"")
-    +panel("Registered users",`<div class="table-wrap"><table><thead><tr><th>Name</th><th>Username / student ID</th><th>Role</th><th>Class</th><th>Status</th></tr></thead><tbody>${users.map(u=>`<tr><td>${escapeHtml(u.full_name)}</td><td>${escapeHtml(u.username)}</td><td>${u.role}</td><td>${escapeHtml(u.class_name||"-")}</td><td>${u.active?"Active":"Inactive"}</td></tr>`).join("")}</tbody></table></div>`,true)
+    +panel("Registered users",`<div class="table-wrap"><table><thead><tr><th>Name</th><th>Username / student ID</th><th>Role</th><th>Class</th><th>Status</th><th>Account</th></tr></thead><tbody>${users.map(u=>`<tr><td>${escapeHtml(u.full_name)}</td><td>${escapeHtml(u.username)}</td><td>${u.role}</td><td>${escapeHtml(u.class_name||"-")}</td><td>${u.active?"Active":"Inactive"}</td><td>${u.role==="admin"?"—":`<button class="btn btn-outline" data-reset-password="${u.id}" data-user-name="${escapeHtml(u.full_name)}">Set password</button>`}</td></tr>`).join("")}</tbody></table></div>`,true)
     +panel("Examinations",examTable(exams),true)
     +panel("Create examination",examForm(classes,subjects),true)
     +panel("Recent results",await resultTable(),true)
@@ -206,6 +512,7 @@ async function renderAdmin(classes,subjects,exams,sessions) {
   bindForm("subjectForm","/api/subjects","Subject added.");
   bindForm("userForm","/api/users","Account created.");
   bindForm("assignForm","/api/assignments","Teacher assignment saved.");
+  bindUserActions();
   bindAdminCredentialsForm();
   bindNewUserRole();
   bindExamForm();
@@ -234,16 +541,38 @@ function bindNewUserRole() {
   const syncFields=()=>{
     const isStudent=role.value==="student";
     $("newUsernameField").classList.toggle("hidden",isStudent);
-    $("newPasswordField").classList.toggle("hidden",isStudent);
     $("studentIdNotice").classList.toggle("hidden",!isStudent);
+    $("newPasswordLabel").textContent=isStudent?"Student initial password":"Teacher initial password";
     username.disabled=isStudent;
     username.required=!isStudent;
-    password.disabled=isStudent;
-    password.required=!isStudent;
+    password.disabled=false;
+    password.required=true;
     classId.required=isStudent;
   };
   role.addEventListener("change",syncFields);
   syncFields();
+}
+function bindUserActions() {
+  const dialog=$("passwordResetDialog");
+  const form=$("passwordResetForm");
+  let userId=null;
+  document.querySelectorAll("[data-reset-password]").forEach(button=>button.addEventListener("click",()=>{
+    userId=button.dataset.resetPassword;
+    $("passwordResetUser").textContent=`Set a new password for ${button.dataset.userName}.`;
+    $("passwordResetValue").value="";
+    $("passwordResetError").textContent="";
+    dialog.showModal();
+  }));
+  $("cancelPasswordReset").addEventListener("click",()=>dialog.close());
+  form.addEventListener("submit",async event=>{
+    event.preventDefault();
+    $("passwordResetError").textContent="";
+    try {
+      await api(`/api/users/${userId}/password`,{method:"PATCH",body:JSON.stringify({password:$("passwordResetValue").value})});
+      dialog.close();
+      toast("Account password updated. The user must sign in again.");
+    } catch(err) { $("passwordResetError").textContent=err.message; }
+  });
 }
 async function renderTeacher(classes,subjects,exams,sessions) {
   $("content").innerHTML=panel("My examinations",examTable(exams),true)+panel("Create examination",examForm(classes,subjects),true)+bulkQuestionPanel(classes,subjects,exams,sessions)+panel("Recent results",await resultTable(),true)+panel("Security events",await securityTable(),true);
@@ -434,7 +763,6 @@ function bindUpdatePanel() {
     const state=await window.kidsvilleDesktop.setAutomaticUpdates(false,token);
     if(state?.error)toast(state.error);
   });
-  window.addEventListener("online",()=>window.kidsvilleDesktop?.notifyOnline());
 }
 
 function examForm(classes,subjects) {
@@ -480,60 +808,152 @@ function bindForm(formId,url,message) {
     if(data.class_id)data.class_id=Number(data.class_id);
     if(data.teacher_id)data.teacher_id=Number(data.teacher_id);
     if(data.subject_id)data.subject_id=Number(data.subject_id);
-    try{await api(url,{method:"POST",body:JSON.stringify(data)});toast(message);await loadDashboard();}catch(err){toast(err.message);}
+    try{
+      const result=await api(url,{method:"POST",body:JSON.stringify(data)});
+      toast(url==="/api/users"?`Account created. Login ID: ${result.username}`:message);
+      await loadDashboard();
+    }catch(err){toast(err.message);}
   });
 }
 async function renderStudent(exams) {
+  clearInterval(scheduleRefreshInterval);
+  const active = await api("/api/attempts/active");
+  if (active.attempt) {
+    await resumeAttempt(active.attempt);
+    return;
+  }
+  const clock = await api("/api/time");
+  const serverNow = new Date(clock.server_now);
   const cards=exams.map(e=>{
-    const start=new Date(e.start_at),close=new Date(e.close_at),now=new Date();
+    const start=new Date(e.start_at),close=new Date(e.close_at),now=serverNow;
     let label=now<start?"Upcoming":now>=close?"Closed":"Available";
-    return `<div class="exam-card"><h3>${escapeHtml(e.title)}</h3><div class="exam-meta">${escapeHtml(e.subject_name)} • ${escapeHtml(e.class_name)}<br>Starts: ${start.toLocaleString()}<br>Duration: ${e.duration_minutes} minutes<br>Status: ${label}</div><div class="actions"><button class="btn btn-primary" data-start-exam="${e.id}" ${label!=="Available"?"disabled":""}>Start examination</button></div></div>`;
+    return `<div class="exam-card"><h3>${escapeHtml(e.title)}</h3><div class="exam-meta">${escapeHtml(e.subject_name)} • ${escapeHtml(e.class_name)}<br>Starts: ${start.toLocaleString()}<br>Duration: ${e.duration_minutes} minutes<br><span data-exam-status="${e.id}">Status: ${label}</span></div><div class="actions"><button class="btn btn-primary" data-start-exam="${e.id}" data-start-at="${escapeHtml(e.start_at)}" data-close-at="${escapeHtml(e.close_at)}" ${label!=="Available"?"disabled":""}>Start examination</button></div></div>`;
   }).join("");
   $("content").innerHTML=panel("My examinations",cards||'<p class="empty">No examinations are currently assigned to your class.</p>',true)+panel("My results",await resultTable(),true);
   document.querySelectorAll("[data-start-exam]").forEach(btn=>btn.addEventListener("click",()=>startExam(btn.dataset.startExam)));
+  scheduleRefreshInterval=setInterval(refreshStudentExamAvailability,15000);
+}
+async function refreshStudentExamAvailability() {
+  if(refreshingSchedule||activeAttempt||!currentUser||currentUser.role!=="student")return;
+  refreshingSchedule=true;
+  try {
+    const clock=await api("/api/time");
+    const serverNow=new Date(clock.server_now);
+    document.querySelectorAll("[data-start-exam]").forEach(button=>{
+      const start=new Date(button.dataset.startAt);
+      const close=new Date(button.dataset.closeAt);
+      const label=serverNow<start?"Upcoming":serverNow>=close?"Closed":"Available";
+      button.disabled=label!=="Available";
+      const status=document.querySelector(`[data-exam-status="${button.dataset.startExam}"]`);
+      if(status)status.textContent=`Status: ${label}`;
+    });
+  } catch(_) {
+    // The global connection indicator reports availability; the exam remains server-validated.
+  } finally {
+    refreshingSchedule=false;
+  }
 }
 async function startExam(examId) {
   try {
+    clearInterval(scheduleRefreshInterval);
+    await getExamOutbox();
+    submissionQueued=false;
+    submissionStorageFailed=false;
     activeExam=(await api("/api/exams")).find(e=>e.id==examId);
+    if(!activeExam)throw new Error("Examination is no longer available.");
+    const requestStartedAt=performance.now();
     const start=await api(`/api/exams/${examId}/start`,{method:"POST",body:"{}"});
     activeAttempt=start.attempt_id;
     activeQuestions=await api(`/api/exams/${examId}/questions`);
     if(!activeQuestions.length)throw new Error("This examination has no questions. Contact your teacher.");
     currentQuestionIndex=0;focusWarnings=0;
-    showExamScreen(start.deadline_at);
+    showExamScreen(start.deadline_at,start.server_now,performance.now()-requestStartedAt);
   } catch(err){toast(err.message);}
 }
-function showExamScreen(deadline) {
+async function resumeAttempt(attempt) {
+  const requestStartedAt=performance.now();
+  activeAttempt=attempt.attempt_id;
+  activeExam=attempt;
+  const pending = await getExamOutbox();
+  submissionQueued=pending.some(operation =>
+    Number(operation.attemptId)===Number(activeAttempt)&&operation.type==="submit"
+  );
+  submissionStorageFailed=false;
+  activeQuestions=await api(`/api/exams/${attempt.exam_id}/questions`);
+  pending.filter(operation=>Number(operation.attemptId)===Number(activeAttempt)&&operation.type==="answer")
+    .forEach(operation=>{
+      const question=activeQuestions.find(item=>Number(item.id)===Number(operation.questionId));
+      if(question)question.selected_option=operation.selectedOption;
+    });
+  if(!activeQuestions.length)throw new Error("This examination has no questions. Contact your teacher.");
+  currentQuestionIndex=0;
+  focusWarnings=0;
+  showExamScreen(attempt.deadline_at,attempt.server_now,performance.now()-requestStartedAt);
+  await updatePendingOperationCount();
+  await flushExamOutbox();
+}
+function resetExamTimer(deadline,serverNow,elapsedSinceServer=0) {
+  timerDeadlineMs=Math.max(0,new Date(deadline).getTime()-new Date(serverNow).getTime()-elapsedSinceServer);
+  timerStartedAt=performance.now();
+}
+function showExamScreen(deadline,serverNow,elapsedSinceServer=0) {
+  resetExamTimer(deadline,serverNow,elapsedSinceServer);
+  $("logoutBtn").disabled=true;
   window.kidsvilleDesktop?.setExaminationActive(true,token);
   $("content").innerHTML=`<section class="panel wide"><div class="exam-top"><div><p class="eyebrow">SECURE EXAMINATION</p><h2>${escapeHtml(activeExam.title)}</h2><p class="muted">${escapeHtml(activeExam.subject_name)} • ${escapeHtml(currentUser.full_name)}</p></div><div><div class="eyebrow">TIME REMAINING</div><div id="timer" class="timer">--:--</div></div></div><div id="questionArea"></div><div class="actions"><button id="prevQuestion" class="btn btn-outline">Previous</button><button id="nextQuestion" class="btn btn-primary">Next</button><button id="submitExam" class="btn btn-danger">Submit examination</button></div></section>`;
   renderQuestion();
   $("prevQuestion").onclick=()=>{currentQuestionIndex=Math.max(0,currentQuestionIndex-1);renderQuestion();};
   $("nextQuestion").onclick=()=>{currentQuestionIndex=Math.min(activeQuestions.length-1,currentQuestionIndex+1);renderQuestion();};
-  $("submitExam").onclick=()=>submitExam("submitted");
+  $("submitExam").onclick=()=>submitExam();
+  if(submissionQueued){
+    document.querySelectorAll("#prevQuestion,#nextQuestion,#submitExam").forEach(control=>{control.disabled=true;});
+    $("submitExam").textContent="Submission pending";
+  }
   timerInterval=setInterval(()=>{
-    const left=Math.max(0,new Date(deadline).getTime()-Date.now());
+    const left=Math.max(0,timerDeadlineMs-(performance.now()-timerStartedAt));
     $("timer").textContent=`${String(Math.floor(left/60000)).padStart(2,"0")}:${String(Math.floor((left%60000)/1000)).padStart(2,"0")}`;
-    if(left<=0)submitExam("submitted");
+    if(left<=0)void submitExam(true);
   },500);
 }
 async function renderQuestion() {
   const q=activeQuestions[currentQuestionIndex];
-  const saved=await api(`/api/exams/${activeExam.id}/questions`).catch(()=>[]);
-  $("questionArea").innerHTML=`<div class="question-box"><p class="eyebrow">QUESTION ${currentQuestionIndex+1} OF ${activeQuestions.length}</p><h3>${escapeHtml(q.prompt)}</h3>${["A","B","C","D"].map(letter=>`<label class="option"><input type="radio" name="answer" value="${letter}"> <strong>${letter}.</strong> ${escapeHtml(q["option_"+letter.toLowerCase()])}</label>`).join("")}</div>`;
+  $("questionArea").innerHTML=`<div class="question-box"><p class="eyebrow">QUESTION ${currentQuestionIndex+1} OF ${activeQuestions.length}</p><h3>${escapeHtml(q.prompt)}</h3>${["A","B","C","D"].map(letter=>`<label class="option"><input type="radio" name="answer" value="${letter}" ${q.selected_option===letter?"checked":""} ${submissionQueued?"disabled":""}> <strong>${letter}.</strong> ${escapeHtml(q["option_"+letter.toLowerCase()])}</label>`).join("")}</div>`;
   $("questionArea").querySelectorAll("input").forEach(input=>input.addEventListener("change",async()=>{
-    try{await api(`/api/attempts/${activeAttempt}/answer`,{method:"POST",body:JSON.stringify({question_id:q.id,selected_option:input.value})});toast("Answer saved.");}
-    catch(err){toast(err.message);}
+    if(submissionQueued)return;
+    q.selected_option=input.value;
+    try {
+      await enqueueExamOperation({
+        type:"answer",
+        attemptId:Number(activeAttempt),
+        questionId:Number(q.id),
+        selectedOption:input.value
+      });
+      void flushExamOutbox();
+    } catch(err) {
+      toast(`Could not securely queue this answer: ${err.message}`);
+    }
   }));
 }
-async function submitExam(status) {
-  if(!activeAttempt)return;
-  clearInterval(timerInterval);
+async function submitExam(automatic=false) {
+  if(!activeAttempt||submissionQueued||submittingAttempt)return;
+  if(automatic&&submissionStorageFailed)return;
+  if(!automatic)submissionStorageFailed=false;
+  submittingAttempt=true;
   try {
-    const result=await api(`/api/attempts/${activeAttempt}/submit`,{method:"POST",body:"{}"});
-    window.kidsvilleDesktop?.setExaminationActive(false,token);
-    activeAttempt=null;
-    $("content").innerHTML=panel("Examination submitted",`<h2 class="success">Your examination has been submitted.</h2><p>Your score: <strong>${result.score}</strong></p><p class="muted">Your attempt is now closed. Contact your teacher for further information.</p>`,true);
-  } catch(err){toast(err.message);}
+    await enqueueExamOperation({type:"submit",attemptId:Number(activeAttempt)});
+    submissionQueued=true;
+    clearInterval(timerInterval);
+    document.querySelectorAll("#questionArea input,#prevQuestion,#nextQuestion").forEach(control=>{control.disabled=true;});
+    $("submitExam").disabled=true;
+    $("submitExam").textContent="Submission pending";
+    setSubmissionStatus("Submission pending");
+    await flushExamOutbox();
+  } catch(err) {
+    submissionStorageFailed=true;
+    toast(`Submission could not be safely queued: ${err.message}`);
+  } finally {
+    submittingAttempt=false;
+  }
 }
 async function resultTable() {
   try {
@@ -551,7 +971,7 @@ async function securityTable() {
 document.addEventListener("click",async e=>{
   if(e.target.id==="exportResults") {
     try {
-      const response=await fetch("/api/results.csv",{headers:{Authorization:`Bearer ${token}`}});
+      const response=await fetch(new URL("/api/results.csv",apiBaseUrl),{headers:{Authorization:`Bearer ${token}`}});
       if(!response.ok) throw new Error("Could not export results.");
       const blob=await response.blob();
       const url=URL.createObjectURL(blob);
@@ -565,7 +985,7 @@ function recordViolation(type,details) {
   if(!activeAttempt)return;
   focusWarnings++;
   api(`/api/attempts/${activeAttempt}/violation`,{method:"POST",body:JSON.stringify({event_type:type,details})})
-    .then(r=>{toast(r.terminated?"Examination terminated because the violation limit was reached.":`Security warning ${r.violation_count} of 3.`);if(r.terminated){activeAttempt=null;clearInterval(timerInterval);loadDashboard();}})
+    .then(r=>{toast(r.terminated?"Examination terminated because the violation limit was reached.":`Security warning ${r.violation_count} of 3.`);if(r.terminated){activeAttempt=null;clearInterval(timerInterval);$("logoutBtn").disabled=false;window.kidsvilleDesktop?.setExaminationActive(false,token);loadDashboard();}})
     .catch(()=>{});
 }
 document.addEventListener("contextmenu",e=>{if(activeAttempt)e.preventDefault();});
@@ -581,16 +1001,28 @@ if(window.kidsvilleDesktop){
   window.kidsvilleDesktop.onWindowFocus(focused=>{if(!focused&&activeAttempt)recordViolation("window_blur","Electron examination window lost focus.");});
   window.kidsvilleDesktop.onCloseRequested(async()=>{
     if(activeAttempt){
-      try{await api(`/api/attempts/${activeAttempt}/violation`,{method:"POST",body:JSON.stringify({event_type:"window_close",details:"Application close requested during examination."})});await api(`/api/attempts/${activeAttempt}/submit`,{method:"POST",body:"{}"});}catch{}
-      activeAttempt=null;
+      try {
+        if(!submissionQueued){
+          await enqueueExamOperation({
+            type:"violation",
+            attemptId:Number(activeAttempt),
+            eventType:"window_close",
+            details:"Application close requested during an examination."
+          });
+        }
+        await enqueueExamOperation({type:"submit",attemptId:Number(activeAttempt)});
+        submissionQueued=true;
+        void flushExamOutbox();
+      } catch(error) {
+        toast(`Could not securely queue the examination before closing: ${error.message}`);
+      }
     }
+    window.kidsvilleDesktop.setExaminationActive(false,token);
     window.kidsvilleDesktop.confirmCloseHandled();
   });
 }
 (async()=>{
-  $("connection").textContent="Local CBT service";
-  if(token){
-    try{const me=await api("/api/me");currentUser=me.user;await loadDashboard();}
-    catch{token="";sessionStorage.removeItem("kv_token");showLogin();}
-  } else showLogin();
+  startConnectionMonitor();
+  if(token) await restoreSession();
+  else showLogin();
 })();

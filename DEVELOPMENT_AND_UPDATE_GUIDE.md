@@ -1,193 +1,213 @@
-# Kids-Ville Academy CBT - Development and Update Guide
+# Kids-Ville CBT Cloud Deployment and Operations
 
-## 1. Development setup
+## 1. Architecture
 
-Requirements:
-- Windows 10 or 11
-- Node.js 20 or newer
-- npm
-- Visual Studio Build Tools for native modules
+The Electron application is now a client, not a server. It loads the existing local UI and sends authenticated HTTPS requests to a public Express API. That API is the only service allowed to access the central PostgreSQL database.
 
-From the project folder:
+```text
+Electron installations ── HTTPS + bearer sessions ──> Express cloud API ── TLS ──> Managed PostgreSQL
+```
+
+The application no longer starts a local Express service, uses Caddy, or has a host/client LAN mode. Client configuration stores only the public API origin in that install's Electron user-data directory. `CLOUD_API_URL` is also a non-secret build-time option for preconfiguring installers. Database URLs and JWT signing keys are server-side secrets and are never packaged in Electron.
+
+## 2. Provision and deploy on Render
+
+The checked-in `render.yaml` is the production deployment definition. It creates a Docker web service and a separate paid Render Postgres instance in the same region. The database is private (`ipAllowList: []`), has storage autoscaling enabled, and is not exposed to student computers. Render supplies a public `onrender.com` hostname and managed HTTPS for the API. The service checks `GET /health`; it starts automatically and applies pending migrations before and during startup. Automatic deploys wait for the GitHub test workflow to pass.
+
+Before the first Blueprint sync:
+
+1. Create/sign in to a Render account and connect the GitHub repository containing this source.
+2. Confirm there is no existing Render production database or service with the names `kids-ville-cbt-production-db` or `kids-ville-cbt-api`. The Blueprint must create new resources. If either name already exists, stop and inspect it; do not sync until you have a reviewed plan that protects its data.
+3. If Oregon is not a suitable region, edit both `region` fields in `render.yaml` to the same nearby Render region before syncing. Select **New > Blueprint**, choose the repository and branch, and review the proposed resources and current plan pricing. The template uses a 1 CPU/2 GB API service and 0.5 CPU/1 GB PostgreSQL service with 5 GB autoscaling storage.
+4. Approve the new resources. Wait for the database and API deploy to finish. Copy the HTTPS URL shown for `kids-ville-cbt-api`; do not use an internal service URL on client computers.
+5. In Render, confirm the API is healthy and `/health` returns `{"status":"ok"}`. Render automatically provisions the service's HTTPS certificate.
+
+The Blueprint generates `JWT_SECRET` in Render's secret environment and wires `DATABASE_URL` from the private database connection string. Neither secret is in source control or an Electron build. The Render internal PostgreSQL endpoint uses a self-signed TLS certificate; `PG_SSL_REJECT_UNAUTHORIZED=false` is set only for this private connection. PostgreSQL traffic remains TLS-encrypted and the database allowlist blocks public access. For other providers, keep `PG_SSL_REJECT_UNAUTHORIZED=true` and use a certificate chain the Node.js runtime can verify.
+
+| Variable | Purpose |
+| --- | --- |
+| `DATABASE_URL` | Managed PostgreSQL connection string; Render references the private internal URL. |
+| `JWT_SECRET` | Random secret of at least 32 characters; Render generates it and stores it server-side. |
+| `NODE_ENV` | Set to `production`. |
+| `PORT` | Supplied automatically by Render. |
+| `PG_POOL_MAX` | Maximum connections per API instance; the template sets `20`. |
+| `PG_SSL_REJECT_UNAUTHORIZED` | Defaults to `true`; set to `false` only for Render's private internal DB endpoint with its self-signed TLS certificate. |
+
+Do not add production credentials to `.env.example`, GitHub variables, or Electron build settings. Render paid Postgres continuously creates backups and supports point-in-time recovery; the available recovery window depends on the Render workspace plan. Use a paid Postgres plan for production. The API writes JSON startup/error logs to standard output; Render retains and surfaces these in the service logs. Configure Render email/notification alerts for failed deploys and service incidents, and monitor `/health` and database recovery status.
+
+The `npm run db:bootstrap-admin` command creates one administrator only when no administrator exists. Open the Render API service's Shell and enter these commands; `read -s` hides the password while typing, and the secret is not part of shell history:
+
+```sh
+read -r -p "Admin username: " BOOTSTRAP_ADMIN_USERNAME
+read -r -s -p "Admin password: " BOOTSTRAP_ADMIN_PASSWORD
+printf '\n'
+export BOOTSTRAP_ADMIN_USERNAME BOOTSTRAP_ADMIN_PASSWORD
+npm run db:bootstrap-admin
+unset BOOTSTRAP_ADMIN_USERNAME BOOTSTRAP_ADMIN_PASSWORD
+```
+
+Use a unique password of at least 12 characters. The command refuses to create another admin if one already exists.
+
+For another Docker host, deploy `Dockerfile`, set the variables above in that host's secret manager, use a managed PostgreSQL service with TLS, and configure its health check to `GET /health`. Keep API and database in a private network/region when possible.
+
+For local API development, create an ignored `.env` from `.env.example`, set `DATABASE_URL` and `JWT_SECRET`, then run:
 
 ```powershell
 npm.cmd install
-npm.cmd run web
+npm.cmd run db:migrate
+npm.cmd run api
 ```
 
-Open `http://localhost:4173`.
+Local development may use a local PostgreSQL service, but installed clients must always be configured with the deployed public HTTPS API origin.
 
-For the desktop application:
+## 3. Migrate existing school records safely
+
+Choose the SQLite database that contains the authoritative school records. Stop the old application and make a separate backup before migration. If different standalone computers have different SQLite databases, the importer does not guess how to merge conflicting accounts or results; reconcile those records separately and select one clean source database.
+
+For source development, the default file is `data\kidsville-cbt.sqlite`. A packaged legacy Electron install normally stores it at `%APPDATA%\kids-ville-cbt\kidsville-cbt.sqlite`.
+
+The Render Blueprint is for a **new, empty** database. Let the deployed API apply schema migrations before importing. If the destination already has any school records, stop: the importer is intentionally designed to refuse a populated target. For a database that already contains production data, do not re-run the importer or replace its `DATABASE_URL`; first create and verify a database backup, then plan a separate, reviewed migration.
+
+To import an authoritative SQLite file into the new Render database, allow only the administrator workstation's current public IP temporarily in the database's external-access allowlist. Copy the external TLS connection string from Render's Connect panel into a process-local `DATABASE_URL` (do not save it in project files), then run:
 
 ```powershell
-npm.cmd start
+try {
+    $env:DATABASE_URL = Read-Host "Paste the Render external PostgreSQL URL"
+    npm.cmd run db:import-sqlite -- --file "C:\path\to\kidsville-cbt.sqlite"
+    if ($LASTEXITCODE -ne 0) { throw "SQLite import failed." }
+} finally {
+    Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
+}
 ```
 
-## 2. Sharing accounts across computers
+Remove the temporary external IP allowlist entry immediately after the import. The API continues to use its private internal connection. Keep the original SQLite file and a separate backup unchanged until account, question, attempt, answer, and result counts have been compared.
 
-The old standalone setup kept a separate SQLite database on every PC. Creating a teacher or changing an administrator password on one PC could not change another PC's local database. Use one host computer and connect all other installs to that host; do not copy or open the SQLite database from a network share.
+The import command:
 
-### Host computer
+- Requires all expected tables in the source SQLite file and a migrated PostgreSQL schema.
+- Refuses to run if any destination school-data table already contains records.
+- Imports records in foreign-key order inside a single PostgreSQL transaction.
+- Preserves primary keys, account password hashes, student ID sequences, examinations, attempts, answers, scores, and security events.
+- Resets PostgreSQL identity sequences to the imported maximum IDs.
+- Opens SQLite read-only and does not change or remove the source file.
 
-Use the existing computer that contains the correct users, classes and school records as the host. Its database remains under that Windows user's Electron `userData` folder. Choose **Host this computer** in **School server connection** and keep the CBT app running while clients are in use. The API listens only on `127.0.0.1:4173`; client traffic must pass through the HTTPS proxy below.
+The importer intentionally does not copy active login sessions. Everyone must sign in again after cutover. Old student records created by the previous app have random password hashes that students were not given; set a new password for each affected student using the administrator's **Set password** action. New student accounts now require an initial password when created.
+Imported staff password hashes are preserved; change any default or previously shared administrator/teacher passwords immediately after cutover.
 
-Configure local DNS or the `hosts` file on every PC so `cbt.school.local` resolves to the host computer's stable LAN IP.
+Do not run the importer a second time against a populated destination. Take a PostgreSQL backup before any subsequent data operations.
 
-Install Caddy on the host. The installer places `Caddyfile` under `resources` in the app installation folder. Run it using the actual installation path (the default is shown):
+## 4. Configure and install Electron clients
 
-```powershell
-caddy run --config "$env:ProgramFiles\Kids-Ville CBT\resources\Caddyfile"
-```
-
-The Caddy config terminates HTTPS using its internal CA and proxies to the host API on loopback. Allow TCP 443 through the host firewall for the school LAN; do not open port 4173 to the LAN.
-
-Because `.school.local` is not a public DNS name, each client must trust the Caddy internal root certificate. On the host, locate Caddy's public root certificate (typically `%APPDATA%\Caddy\pki\authorities\local\root.crt`), copy **only `root.crt`** to each client, and install it into the Windows Trusted Root Certification Authorities store from an elevated terminal:
-
-```powershell
-certutil -addstore -f Root C:\path\to\root.crt
-```
-
-Do not copy or distribute Caddy's private CA key. Keep the host running and ensure `https://cbt.school.local` opens without certificate warnings before configuring clients.
-
-### Client computers
-
-Install the same current Kids-Ville CBT installer. At the login screen, open **School server connection**, select **Connect to the school's host computer**, keep the URL `https://cbt.school.local`, and save/restart. Repeat on each client. Those installs will authenticate against the host's users and access the same school database; their local databases are not used in client mode.
-
-The connection mode is saved in each install's user-data folder and survives app updates. The original host database is not moved or overwritten. A computer with a separate set of records should not be made the host until its data has been deliberately backed up and migrated.
-
-If a client cannot log in, first verify DNS resolution, host availability, Caddy, TCP 443 and certificate trust. Do not resolve TLS errors by disabling certificate verification.
-
-## 3. Installed features
-
-### Bulk question import
-
-Teachers and administrators can open `BULK QUESTION IMPORT` on their dashboard, paste or load a `.txt`/`.csv` file, preview parsed questions, edit every prompt and option, select a correct answer, and import the set into an examination. Import is transaction-safe. Replacing existing questions requires confirmation.
-
-Supported numbering and option styles include `1.`, `1)`, `1-`, `A.`, `A)`, `(a)`, and lower-case parenthesized options.
-
-### Bulk student ID generator
-
-Administrators can open `BULK STUDENT ID GENERATOR`, select an academic session and class, view totals and missing IDs, generate IDs, copy or export the register, and print it.
-
-The format is:
-
-`KVA-[CLASS-CODE]-[YEAR]-[SERIAL]`
-
-Examples:
-
-- `KVA-JSS1-2026-0001`
-- `KVA-PRI2-2026-0001`
-
-IDs are stored in both the student login username and `admission_no`. Existing IDs are never overwritten. Each class/year has a database-backed sequence.
-
-New student registrations automatically receive the next ID. The database remains in SQLite and existing records are preserved.
-
-### Automatic updates
-
-The Electron main process uses `electron-updater`, NSIS, and GitHub Releases. Administrators can open the `Updates` item in the top navigation to see the current/latest version, progress, automatic-update controls, download, and install actions.
-
-Updates only install after no examination is active.
-
-## 4. GitHub Releases configuration
-
-1. Create the public repository `https://github.com/ekydest/kids-ville-cbt`. Installed clients cannot safely contain credentials for private release downloads.
-2. The build defaults to `ekydest/kids-ville-cbt`. If you choose a different repository, set `GH_OWNER` and `GH_REPO` in the ignored local `.env` file (copy `.env.example`) or set environment variables:
+Build an installer with the cloud API origin embedded:
 
 ```powershell
-$env:GH_OWNER="your-github-owner"
-$env:GH_REPO="your-github-repository"
-```
-
-The configured repository is embedded into each installer by electron-builder. The release preflight rejects a missing, private, or inaccessible publishing repository.
-3. Copy `.env.example` to `.env` and set `GH_TOKEN` locally, or set it in the publishing terminal. `.env` is ignored by Git and is not included in the installer:
-
-```powershell
-$env:GH_TOKEN="github_personal_access_token"
-```
-
-The token needs permission to create releases and upload assets for the repository.
-4. For GitHub Actions, create a repository secret `GH_TOKEN`. The workflow targets `ekydest/kids-ville-cbt`.
-
-Never commit `GH_TOKEN`, signing certificates, or private keys.
-
-## 5. Build and publish commands
-
-Build only:
-
-```powershell
-npm.cmd run build
+$env:CLOUD_API_URL="https://your-cloud-api.example.com"
 npm.cmd run build:win
 ```
 
-Build and publish to GitHub Releases:
+`CLOUD_API_URL` is public endpoint configuration, not a credential. If no URL is embedded, open **Client mode · cloud connection** at the login screen, enter the public HTTPS API origin, and save/restart. Repeat on each install. All clients authenticate against the same cloud API/database from any internet connection.
+
+The Super Admin creates teachers and students in the existing account screen. Students receive a generated student ID and the initial password set by the administrator. Teacher accounts use their assigned username and password. Administrators can reset teacher/student passwords from the registered-users list.
+
+The app requires a live internet connection for sign-in and to start an examination. Temporary interruptions during an active examination are handled by the encrypted response queue, but the cloud server still rejects answers received after the scheduled deadline; offline examination mode is not supported.
+
+## 5. Authentication, sessions, and examinations
+
+- Password hashes are generated with bcrypt; password values are never stored as plaintext.
+- Staff sign in with username/password; students sign in with generated student ID/password.
+- JWTs expire after 12 hours and have a matching database session row. Logout, account deactivation, and password reset revoke sessions.
+- The API re-loads the active account and role for each authenticated request. Route authorization is enforced server-side.
+- Login attempts are rate-limited per API instance. If horizontally scaling the API, use a shared rate-limit store or route requests consistently.
+- Exam starts are validated against the server's schedule, class, duration, and existing attempts. PostgreSQL transactions and unique constraints prevent a student from creating duplicate attempts.
+- Exam start/deadline validation and submission timestamps use PostgreSQL's clock; changing a client computer's clock cannot extend an examination.
+- Answer writes use a unique attempt/question row, so retrying after an uncertain network response updates the same answer rather than duplicating it. Submissions are idempotent and can safely be retried.
+- During a temporary outage, unacknowledged answer and submission operations are kept in an OS-encrypted Electron queue and replayed in order after reconnection. The connection indicator reports connection and pending/successful submission states.
+- Submission and objective grading are performed by the API, not by the renderer.
+- Set `PG_POOL_MAX` to fit the PostgreSQL provider's connection cap when choosing the number of API instances.
+
+## 6. Database migrations and backups
+
+SQL migrations live in `server/migrations/` and are recorded in `schema_migrations`. Render runs `npm run db:migrate` before deploying a new service version, and API startup checks/applies pending migrations while holding a PostgreSQL advisory lock. Current migrations are additive. Before shipping any migration that changes production schema, create a logical export or verify a recent point-in-time-recovery point; review migration SQL and use expand/contract changes rather than dropping/renaming data in place.
+
+Render's paid Postgres service provides continuous point-in-time recovery and on-demand logical exports. Before the first exam, confirm the database's Recovery page shows backups/recovery availability. Run a restore drill into a **new disposable database**, validate it, and never test a restore by overwriting the live database. Keep a second copy of important exports in encrypted storage with access limited to school administrators.
+
+For an additional manual logical backup from Windows, install PostgreSQL client tools, temporarily allow the trusted workstation IP if required, and set the Render external connection string in the current PowerShell session without saving it in project files:
+
+```powershell
+try {
+    $env:DATABASE_URL = Read-Host "Paste the Render external PostgreSQL URL"
+    $backupDirectory = Join-Path $env:USERPROFILE "Documents\KidsVilleBackups"
+    New-Item -ItemType Directory -Force -Path $backupDirectory | Out-Null
+    $backupPath = Join-Path $backupDirectory ("kidsville-{0}.dump" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
+    pg_dump --format=custom --no-owner --no-acl --file $backupPath $env:DATABASE_URL
+    if ($LASTEXITCODE -ne 0) { throw "PostgreSQL backup failed." }
+} finally {
+    Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
+}
+```
+
+Protect the resulting dump as sensitive student data. For a restore drill, use a **new empty test database** and run:
+
+```powershell
+try {
+    $env:RESTORE_DATABASE_URL = Read-Host "Paste the empty test database URL"
+    pg_restore --dbname $env:RESTORE_DATABASE_URL --no-owner --no-acl --single-transaction $backupPath
+    if ($LASTEXITCODE -ne 0) { throw "PostgreSQL restore drill failed." }
+} finally {
+    Remove-Item Env:RESTORE_DATABASE_URL -ErrorAction SilentlyContinue
+}
+```
+
+Never add `--clean` when restoring into any database that might contain production records. Remove any temporary IP allowlist rule after the backup or restore.
+
+The legacy SQLite file is retained as a migration/backup source only. The cloud API has no SQLite runtime fallback and clients do not create local school databases.
+
+## 7. Install the same Windows client on every computer
+
+After deployment, set the API URL on each client once. You can produce one preconfigured installer for every computer:
+
+```powershell
+$env:CLOUD_API_URL="https://your-render-api.onrender.com"
+npm.cmd run build:win
+```
+
+Install the same `release\KidsVille_CBT_Setup.exe` on the administrator workstation and all student/teacher computers. The app URL is public configuration, not a credential. If the installer was built without it, configure the same HTTPS API origin under **Client mode · cloud connection** on each computer. No machine is a host/server, and the school LAN is not required.
+
+## 8. Publish future application updates
+
+The Electron updater downloads public GitHub Releases from `ekydest/kids-ville-cbt`. The repository must remain public so installed computers can download release assets without embedding a token. The included `release.yml` workflow uses GitHub's short-lived workflow token; it does not need a personal token. Set a GitHub **repository variable** named `CLOUD_API_URL` to the production API origin. Never store database credentials or `JWT_SECRET` in GitHub, and never store a GitHub publishing token in Electron metadata.
+
+For each application update:
+
+1. Make and test changes; bump the `version` in `package.json` to a new version.
+2. If a database schema change is needed, add a numbered SQL migration. Back up the production DB, inspect the migration for data loss, and let the API's migration runner apply it. Electron-only updates do not alter PostgreSQL data.
+3. Merge to the deployment branch after the test workflow succeeds. Render deploys the API only after GitHub CI checks pass.
+4. In GitHub, open **Actions > Publish Windows Release > Run workflow**. The workflow runs `npm test`, validates the public HTTPS API URL and newer version, confirms the live `/health` response, then builds and publishes the Windows installer and updater metadata.
+5. Verify the GitHub Release contains `KidsVille_CBT_Setup.exe`, `latest.yml`, and the blockmap. Test update detection on a non-exam client before wider rollout.
+6. Installed computers download the release over HTTPS and install it on quit/restart. Updates are deferred while an examination is active.
+
+NSIS application updates replace program files; shared student accounts, schedules, questions, attempts, answers, and results remain in PostgreSQL and are not part of the installer. Keep the existing cloud API URL saved on each client. Older installs without the updater need a one-time manual installation.
+
+## 9. Production acceptance checks
+
+Do not treat deployment as accepted until all of these are verified against the public HTTPS address:
+
+1. `GET https://<api-host>/health` returns HTTP 200 and `{"status":"ok"}`.
+2. Create a test student from the Super Admin account on computer A; sign in using that student's ID/password from computer B over a separate internet connection, with no LAN/host server running.
+3. From different computers, log in two test students, start simultaneously scheduled exams, save distinct answers, submit both, and confirm both results appear in the shared admin result screen.
+4. During a controlled test, temporarily disconnect one client, confirm the pending state appears, restore internet, and verify queued answers/submission sync without duplicate attempts/results.
+5. Confirm new API error log entries include an `X-Request-Id` but do not include passwords, bearer tokens, or request bodies.
+6. Confirm the latest database backup/recovery point exists and complete a restore drill to a separate disposable database.
+7. Publish a test release and confirm an installed test client detects and installs it without changing cloud records.
+
+These are deployment acceptance steps, not results from this development environment. A real cross-computer test requires the Render resources to be deployed and authorized test accounts to exist.
 
 ```powershell
 npm.cmd run publish:update
 ```
 
-The output installer and update metadata are written to `release/`. electron-builder produces `latest.yml` and the NSIS blockmap for Windows updates.
+For GitHub Actions, set a repository variable named `CLOUD_API_URL` to the public API origin. The release workflow embeds this non-secret origin in new installers. Existing installs retain their saved API address when updated.
 
-Before publishing:
+Increase `version` in `package.json` before each release. Older clients without the updater need a one-time manual installation of a current installer. Update checks and UI remain under the administrator's **Updates** navigation item. Updates are deferred while an examination is active.
 
-1. Test the application locally.
-2. Increase `version` in `package.json` using semantic versioning.
-3. Run `npm.cmd run build:win`.
-4. Install and test the generated NSIS installer on a separate Windows computer.
-5. Set `GH_TOKEN`.
-6. Run `npm.cmd run publish:update`.
-
-The publishing preflight rejects a release whose version is not greater than the latest GitHub release. The generated NSIS installer and `latest.yml`/blockmap assets are uploaded to the configured Releases repository.
-
-The Windows build command disables executable resource editing to avoid a Windows symlink-privilege error from the electron-builder helper. No code-signing certificate is configured, so the installer remains unsigned; update package SHA-512 integrity metadata is still generated and verified.
-
-### Existing client computers
-
-Clients can update only if their installed build already contains `electron-updater` and the correct repository feed metadata. An older installer built before updater support cannot discover a new feed by itself. Distribute and install this corrected NSIS installer **once** on those computers; after that, they check the configured public GitHub Releases feed on startup and every 30 minutes. Updates download in the background and install on application exit, but installation is deferred while an examination is active.
-
-Check `release/latest.yml` and the GitHub Release assets after publishing. Each release must contain the `.exe` installer, `latest.yml`, and the blockmap asset. Confirm one installed client can reach `https://github.com/<GH_OWNER>/<GH_REPO>/releases/latest`.
-
-Never publish the same version twice.
-
-## 6. Database backups and migration recovery
-
-The application stores production data at:
-
-`%APPDATA%\kids-ville-cbt\kidsville-cbt.sqlite`
-
-The Electron main process also sets the data directory to Electron's `userData` directory. Existing databases are not replaced during application updates.
-
-Before each migration, the database module creates a timestamped copy under `backups/` in the data directory. Stop the application before copying or restoring a backup manually.
-
-Recovery:
-
-1. Exit all application instances.
-2. Copy the database back to `kidsville-cbt.sqlite`.
-3. Start the application.
-4. Verify users, classes, questions, attempts, and student IDs.
-
-## 7. Update testing checklist
-
-- Fresh NSIS installation
-- Upgrade from `1.0.1` to `1.0.2`
-- Upgrade with an active examination
-- Offline startup and update check
-- Internet reconnection update check
-- Interrupted or invalid download
-- Database preservation after update
-- Multiple installed computers
-- Automatic update enable/disable
-- Manual check/download/install
-
-Real Electron update testing requires two separately installed signed or unsigned Windows test builds. electron-updater may reject an invalid or incompletely published latest.yml package.
-
-## 8. Modified source files
-
-- `server/db.js` - schema migrations, sessions, ID sequences, backup support
-- `server/index.js` - bulk parsing/import, session and student ID APIs
-- `public/app.js` - bulk import, student ID, update dashboards
-- `public/styles.css` - validation highlighting
-- `electron/main.js` - secure electron-updater IPC and update events
-- `electron/preload.js` - renderer update/examination bridge
-- `package.json` - electron-updater and build/publish scripts
-- `.env.example` - publishing environment names
-- `DEVELOPMENT_AND_UPDATE_GUIDE.md` - operations guide
+The installer is unsigned unless a Windows code-signing certificate is configured. Windows may display an unknown-publisher warning.

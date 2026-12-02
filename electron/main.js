@@ -1,26 +1,29 @@
-const { app, BrowserWindow, globalShortcut, ipcMain, net } = require("electron");
+const { app, BrowserWindow, globalShortcut, ipcMain, net, safeStorage } = require("electron");
 const { autoUpdater } = require("electron-updater");
-const crypto = require("crypto");
 const path = require("path");
 const fs = require("fs");
 const { pathToFileURL } = require("url");
+const packageMetadata = require("../package.json");
+const { normalizeCloudApiUrl } = require("./cloud-api-url");
+const { createExamOutbox } = require("./exam-outbox");
 
 let mainWindow;
-let serverModule;
 let activeExamination = false;
 const userDataPath = app.getPath("userData");
 const settingsPath = path.join(userDataPath, "update-settings.json");
 const deploymentPath = path.join(userDataPath, "deployment.json");
-const LOCAL_SERVER_URL = "http://localhost:4173";
-const SCHOOL_SERVER_URL = "https://cbt.school.local";
+const examOutboxPath = path.join(userDataPath, "exam-outbox.enc");
+const examOutbox = createExamOutbox({ fs, safeStorage, filePath: examOutboxPath });
 const rendererPath = path.resolve(__dirname, "..", "public", "index.html");
 const rendererUrl = pathToFileURL(rendererPath).href;
-let deployment = { mode: "host", serverUrl: LOCAL_SERVER_URL };
+const defaultCloudApiUrl = normalizeCloudApiUrl(
+  process.env.CLOUD_API_URL || packageMetadata.cloudApiUrl || ""
+);
+let deployment = { serverUrl: defaultCloudApiUrl };
 try {
   const savedDeployment = JSON.parse(fs.readFileSync(deploymentPath, "utf8"));
-  if (savedDeployment.mode === "client" && savedDeployment.serverUrl === SCHOOL_SERVER_URL) {
-    deployment = { mode: "client", serverUrl: SCHOOL_SERVER_URL };
-  }
+  const savedUrl = normalizeCloudApiUrl(savedDeployment.serverUrl);
+  if (savedUrl) deployment = { serverUrl: savedUrl };
 } catch (_) {}
 const serverUrl = deployment.serverUrl;
 let updateSettings = { automatic: true };
@@ -96,13 +99,9 @@ async function getAuthenticatedRole(event, token) {
 
 function saveDeploymentConfig(value) {
   if (activeExamination) return { error: "Connection settings cannot change during an examination." };
-  if (value?.mode === "host") {
-    deployment = { mode: "host", serverUrl: LOCAL_SERVER_URL };
-  } else if (value?.mode === "client" && value.serverUrl === SCHOOL_SERVER_URL) {
-    deployment = { mode: "client", serverUrl: SCHOOL_SERVER_URL };
-  } else {
-    return { error: "Select host mode or use the configured secure school server URL." };
-  }
+  const apiUrl = normalizeCloudApiUrl(value?.serverUrl);
+  if (!apiUrl) return { error: "Enter the public HTTPS address of the cloud API. Local and private network addresses are not allowed." };
+  deployment = { serverUrl: apiUrl };
   fs.mkdirSync(userDataPath, { recursive: true });
   fs.writeFileSync(deploymentPath, JSON.stringify(deployment, null, 2));
   app.relaunch();
@@ -163,21 +162,6 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
-  if (deployment.mode === "host") {
-    process.env.PORT = "4173";
-    process.env.HOST = "127.0.0.1";
-    process.env.KIDS_VILLE_DATA_DIR = userDataPath;
-    require("dotenv").config({ path: path.join(userDataPath, ".env") });
-    if (!process.env.JWT_SECRET || /CHANGE-THIS|replace-with/i.test(process.env.JWT_SECRET)) {
-      const secretPath = path.join(userDataPath, "jwt-secret");
-      fs.mkdirSync(userDataPath, { recursive: true });
-      if (!fs.existsSync(secretPath)) {
-        fs.writeFileSync(secretPath, crypto.randomBytes(48).toString("hex"));
-      }
-      process.env.JWT_SECRET = fs.readFileSync(secretPath, "utf8").trim();
-    }
-    serverModule = require("../server/index.js");
-  }
   createWindow();
 
   autoUpdater.autoDownload = false;
@@ -290,11 +274,44 @@ app.whenReady().then(() => {
     if (!isTrustedRenderer(event)) return { error: "Untrusted application window." };
     return saveDeploymentConfig(value);
   });
-  ipcMain.on("examination-active", async (event, active, token) => {
-    if (active && isTrustedRenderer(event)) {
-      activeExamination = true;
-      autoUpdater.autoInstallOnAppQuit = false;
+  ipcMain.handle("exam-outbox:get", (event, userId) => {
+    if (!isTrustedRenderer(event)) return { error: "Untrusted application window." };
+    try {
+      const id = Number(userId);
+      if (!Number.isSafeInteger(id) || id < 1) throw new Error("Invalid account.");
+      return { operations: examOutbox.getForUser(id) };
+    } catch (error) {
+      return { error: error.message };
     }
+  });
+  ipcMain.handle("exam-outbox:enqueue", (event, value) => {
+    if (!isTrustedRenderer(event)) return { error: "Untrusted application window." };
+    try {
+      return { ok: true, id: examOutbox.enqueue(value) };
+    } catch (error) {
+      return { error: error.message };
+    }
+  });
+  ipcMain.handle("exam-outbox:acknowledge", (event, userId, operationId) => {
+    if (!isTrustedRenderer(event)) return { error: "Untrusted application window." };
+    try {
+      const id = Number(userId);
+      if (!Number.isSafeInteger(id) || id < 1) throw new Error("Invalid account.");
+      examOutbox.acknowledge(id, operationId);
+      return { ok: true };
+    } catch (error) {
+      return { error: error.message };
+    }
+  });
+  ipcMain.on("examination-active", async (event, active, token) => {
+    if (!isTrustedRenderer(event)) return;
+    if (!active) {
+      activeExamination = false;
+      autoUpdater.autoInstallOnAppQuit = true;
+      return;
+    }
+    activeExamination = true;
+    autoUpdater.autoInstallOnAppQuit = false;
     if (await getAuthenticatedRole(event, token) !== "student") return;
     try {
       const response = await net.fetch(new URL("/api/attempts/active", serverUrl), {

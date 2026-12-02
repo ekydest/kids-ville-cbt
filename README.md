@@ -1,142 +1,75 @@
 # Kids-Ville Academy CBT
 
-A Windows desktop CBT starter application with a local Express API and SQLite database. It includes role-based login, basic school administration, exam creation, multiple-choice questions, student attempts, timed exams, automatic objective marking, result viewing and CSV export.
+Kids-Ville CBT is an Electron desktop application backed by a cloud-hosted Express API and PostgreSQL. Installed computers are clients only: they do not start a local school server or store a second school database. All accounts, schedules, questions, answers, examination attempts, and results use the same cloud database over HTTPS.
 
-## Important scope note
+## Architecture
 
-This is a functional starter/MVP, not yet a fully production-hardened school CBT platform. It uses a local SQLite database and API on a designated host computer, with Electron clients able to connect to that shared API over HTTPS. It does **not** include cloud Supabase synchronization, signed offline exam packages, encrypted SQLite/SQLCipher, complete device enrollment, Windows Assigned Access provisioning, Excel `.xlsx` exports, essay marking, term enrollment workflows or a tested production kiosk lockdown.
+- **Electron client:** Keeps the existing school-management and examination interface. The only client-side deployment setting is the public HTTPS API address; it contains no database credentials or signing keys.
+- **Express API:** Enforces password authentication, database-backed sessions, role permissions, examination schedules and deadlines, answer persistence, and grading.
+- **PostgreSQL:** Holds the authoritative shared school data. Versioned SQL migrations are applied by the API startup command.
+- **Cloud hosting:** The included [Render Blueprint](./render.yaml) provisions the Docker API and a private managed PostgreSQL database. Render terminates public HTTPS; API-to-database connections use TLS. The Dockerfile can also be deployed to another compatible provider.
 
-Browser/Electron event restrictions are not a substitute for Windows kiosk policy. A managed Windows deployment is required for stronger OS-level lockdown. The app cannot prevent every system shortcut or guarantee that power loss will submit an exam.
+The application requires an internet connection to sign in and start examinations. During a temporary outage, the Electron client keeps unsent answers in an OS-encrypted local queue and retries them after connectivity returns. The server remains authoritative and rejects answers received after the examination deadline; this is not offline exam mode. The host workstation connects to the same cloud API as every other computer.
 
-## Requirements
+See the [deployment and operations guide](./DEVELOPMENT_AND_UPDATE_GUIDE.md) for Render provisioning, safe data migration, backup/restore drills, client installation, production acceptance checks, and publishing future updates.
 
-- Windows 10 or Windows 11
-- Node.js LTS (20 or newer recommended)
-- npm
-- Visual Studio Build Tools may be required to compile `better-sqlite3` if a prebuilt binary is unavailable.
+## Cloud deployment
 
-## Setup in VS Code
+Configure these values as **server-side secrets/environment variables** in the cloud provider:
 
-1. Extract the ZIP file.
-2. Open the extracted `kids-ville-cbt` folder in VS Code.
-3. Open Terminal > New Terminal.
-4. Run:
+- `DATABASE_URL` — managed PostgreSQL connection string.
+- `JWT_SECRET` — randomly generated secret with at least 32 characters.
+- `NODE_ENV=production`.
+- `PORT` — normally supplied by the cloud platform.
 
-```powershell
-npm install
-```
+Deploy the Docker image and configure the provider's health check to `GET /health`. For a new empty database, create the first administrator with `npm run db:bootstrap-admin` using temporary `BOOTSTRAP_ADMIN_USERNAME` and `BOOTSTRAP_ADMIN_PASSWORD` secrets, then remove those bootstrap values.
 
-5. Start the desktop application:
+Build the Windows installer with the public HTTPS API origin configured:
 
 ```powershell
-npm start
-```
-
-The application opens in an Electron window and starts the local API at `http://localhost:4173`.
-
-By default, the computer is configured as the data host. To use the same users and school records on other computers, set up the host and TLS proxy described in [DEVELOPMENT_AND_UPDATE_GUIDE.md](./DEVELOPMENT_AND_UPDATE_GUIDE.md). On each client, choose **School server connection** > **Connect to the school's host computer** and use `https://cbt.school.local`.
-
-To run the API as a browser-based portal:
-
-```powershell
-npm run web
-```
-
-Then open `http://localhost:4173`.
-
-## Initial Super Admin
-
-On first run, the database is created automatically.
-
-Default login:
-
-- Username: `admin`
-- Password: `ChangeMe123!`
-
-Change this immediately before using real student data. Set `ADMIN_USERNAME`, `ADMIN_PASSWORD` and `JWT_SECRET` in your environment before the first database initialization. The default credentials are for local development only.
-
-## Build Windows installer
-
-Run:
-
-```powershell
-npm run dist
-```
-
-The installer will be created in the `release` folder, typically as:
-
-`KidsVille_CBT_Setup.exe`
-
-Test the installer on a separate Windows 10/11 computer before school deployment.
-
-## Kiosk mode
-
-The Electron app can be launched with `KIOSK_MODE=true` to use Electron's kiosk window mode. This is not equivalent to Windows Assigned Access and does not by itself lock down Windows. Configure Windows Assigned Access or an equivalent managed kiosk policy separately, using an IT administrator account and a dedicated standard student account.
-
-## Database
-
-SQLite database path in development:
-
-`data/kidsville-cbt.sqlite`
-
-In the installed desktop application, the database is stored under `%APPDATA%\kids-ville-cbt\kidsville-cbt.sqlite`.
-Back up this file only when the application is closed, or use SQLite's backup mechanism. Do not manually edit production records.
-
-For multi-computer use, only the host computer's database is authoritative. Client-mode applications use the host API and do not create or synchronize a second school database. Never share the SQLite file over a network drive.
-
-## Current functionality
-
-- Admin login
-- Teacher and student account creation
-- Class and subject creation
-- Teacher-class-subject assignment
-- Examination creation and scheduling
-- Multiple-choice question entry
-- Student exam start validation
-- Server-side exam deadline enforcement
-- Answer autosaving
-- Objective grading
-- Result listing
-- CSV export
-- Basic focus and restricted-shortcut event logging
-- Bulk question preview and import with explicit answer-key selection
-- Transaction-safe sequential student ID generation and CSV register export
-- GitHub Releases updater for NSIS-installed Electron builds
-
-## Automatic updates
-
-Each distributed Windows installer is configured to check the public GitHub repository `ekydest/kids-ville-cbt`. Create that repository before publishing. To use a different repository, set `GH_OWNER` and `GH_REPO` in a local `.env` from `.env.example` or in PowerShell before building:
-
-```powershell
-$env:GH_OWNER="your-github-owner"
-$env:GH_REPO="your-github-repository"
+$env:CLOUD_API_URL="https://your-cloud-api.example.com"
 npm.cmd run build:win
 ```
 
-For publishing, also set `GH_TOKEN` in the publishing environment and run:
+If no API URL was embedded at build time, enter the cloud API URL under **Cloud server connection** on each installed computer. Local, private-network and non-HTTPS addresses are rejected.
+
+## Migrate existing SQLite records
+
+Back up the existing SQLite database while the old application is closed. Create and migrate a **new, empty** cloud PostgreSQL database, then import the selected SQLite database:
 
 ```powershell
-$env:GH_TOKEN="your-release-token"
-npm.cmd run publish:update
+npm.cmd run db:migrate
+npm.cmd run db:import-sqlite -- --file "C:\path\to\kidsville-cbt.sqlite"
 ```
 
-Use a public GitHub repository so installed computers can download releases without embedding a secret token. Every release must contain the installer, `latest.yml`, and blockmap assets. Computers with older installers that were built without the updater need a one-time manual installation of a current NSIS installer; subsequent releases are checked automatically. See [DEVELOPMENT_AND_UPDATE_GUIDE.md](./DEVELOPMENT_AND_UPDATE_GUIDE.md) for client upgrade and troubleshooting instructions.
+The importer preserves account IDs, password hashes, classes, subjects, assignments, academic sessions, student IDs, exams, questions, attempts, answers, results, and security events. It refuses to write into a non-empty PostgreSQL database and never modifies the SQLite source. Select the authoritative existing database before importing; separate SQLite databases from different computers are not automatically merged. Migrate once, then use the cloud database as the single source of truth.
 
-## Recommended next implementation milestones
+The source-development database is `data/kidsville-cbt.sqlite`. An installed legacy Electron app normally stores its database under `%APPDATA%\kids-ville-cbt\kidsville-cbt.sqlite`.
 
-1. Add password change and account recovery.
-2. Add term-based student enrollment and bulk Excel import.
-3. Add question-bank records independent of exams and immutable published exam snapshots.
-4. Add `.xlsx` export using ExcelJS.
-5. Add teacher-specific assignment filtering in all APIs.
-6. Add essay and short-answer marking.
-7. Add robust crash/power-loss attempt recovery and review workflows.
-8. Add encrypted local storage and device enrollment.
-9. Add signed offline exam packages and conflict-safe synchronization.
-10. Add Supabase cloud authentication/API and Row Level Security.
-11. Add Windows Assigned Access deployment documentation and real-device security testing.
-12. Add automated tests, installer signing and update infrastructure.
+Older student records may have generated password hashes that students never received. After importing, an administrator must set each affected student's password from the **Registered users** list before that student can sign in. Students sign in with their generated student ID and password; teachers and administrators use their username and password.
+Imported staff password hashes are preserved. Change any default or previously shared administrator/teacher passwords immediately after cutover.
 
-## Security notice
+## Existing features
 
-Do not deploy this starter with default credentials, the development JWT secret, or real student data until security hardening and testing are completed. The local API is intended for a single computer / development pilot. For a school computer laboratory, design a proper central server or cloud API with TLS, per-user authorization, managed devices and an audited offline workflow.
+- Administrator, teacher, and student roles
+- Classes, subjects, teacher assignments, and account management
+- Generated student IDs and register export
+- Examination creation and scheduling
+- Question entry, bulk question preview/import, and answer keys
+- Server-enforced exam deadlines, answer saving, submission, and grading
+- Results, CSV export, and examination security-event reporting
+- Electron update controls under the administrator's **Updates** navigation item
+
+## Development
+
+Requirements: Windows 10/11, Node.js 20 or newer, npm, and access to a PostgreSQL database.
+
+```powershell
+npm.cmd install
+npm.cmd run db:migrate
+npm.cmd run api
+```
+
+Set `DATABASE_URL` and `JWT_SECRET` in a local ignored `.env` file based on `.env.example`. The web UI is served by the API. To run the Electron client, configure its cloud API URL; it does not start the API itself.
+
+Never commit `.env`, database connection strings, production JWT secrets, or cloud-provider credentials.

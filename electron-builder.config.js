@@ -6,6 +6,9 @@ const repo = process.env.GH_REPO || "kids-ville-cbt";
 
 module.exports = {
   ...packageJson.build,
+  extraMetadata: {
+    cloudApiUrl: process.env.CLOUD_API_URL || ""
+  },
   publish: [
     {
       provider: "github",

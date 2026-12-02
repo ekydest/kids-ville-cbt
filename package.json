@@ -1,33 +1,36 @@
 {
   "name": "kids-ville-cbt",
-  "version": "1.0.2",
+  "version": "1.1.1",
   "description": "Kids-Ville Academy Computer Based Testing System",
   "main": "electron/main.js",
   "scripts": {
     "start": "electron .",
-    "web": "node server/index.js",
-    "dev": "concurrently \"npm: web\" \"wait-on http://localhost:4173 && electron .\"",
+    "api": "node server/start.js",
+    "web": "node server/start.js",
+    "db:migrate": "node server/migrate.js",
+    "db:bootstrap-admin": "node scripts/bootstrap-admin.js",
+    "db:import-sqlite": "node scripts/import-sqlite-to-postgres.js",
+    "test": "node --test",
     "build": "npm run build:win",
     "build:win": "node scripts/validate-release-config.js && electron-builder --win nsis --config electron-builder.config.js --config.win.signAndEditExecutable=false",
     "dist": "npm run build:win",
     "dist:dir": "electron-builder --dir",
-    "publish:update": "node scripts/validate-release-config.js --publish && electron-builder --win nsis --config electron-builder.config.js --config.win.signAndEditExecutable=false --publish always",
-    "postinstall": "electron-builder install-app-deps"
+    "publish:update": "node scripts/validate-release-config.js --publish && electron-builder --win nsis --config electron-builder.config.js --config.win.signAndEditExecutable=false --publish always"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
-    "better-sqlite3": "^11.8.1",
     "cors": "^2.8.5",
-    "express": "^4.21.2",
-    "jsonwebtoken": "^9.0.2",
     "dotenv": "^16.4.7",
-    "electron-updater": "^6.6.2"
+    "electron-updater": "^6.6.2",
+    "express": "^4.21.2",
+    "express-rate-limit": "^8.7.5",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
-    "concurrently": "^9.1.2",
+    "better-sqlite3": "^11.8.1",
     "electron": "^34.1.1",
-    "electron-builder": "^25.1.8",
-    "wait-on": "^8.0.2"
+    "electron-builder": "^25.1.8"
   },
   "build": {
     "appId": "com.kidsville.cbt",
@@ -37,16 +40,8 @@
     },
     "files": [
       "electron/**/*",
-      "server/**/*",
       "public/**/*",
-      "package.json",
-      "node_modules/**/*"
-    ],
-    "extraResources": [
-      {
-        "from": "Caddyfile",
-        "to": "Caddyfile"
-      }
+      "package.json"
     ],
     "win": {
       "target": [
