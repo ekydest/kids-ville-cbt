@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' http://localhost:4173 https://cbt.school.local">
+  <title>Kids-Ville Academy | CBT</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand-mark">K</div>
+      <div><strong>KIDS-VILLE ACADEMY</strong><small>COMPUTER-BASED TESTING SYSTEM</small></div>
+      <nav id="topNav" class="top-nav hidden" aria-label="Main navigation"></nav>
+      <div class="top-spacer"></div>
+      <span id="connection" class="connection">Connecting...</span>
+      <button id="logoutBtn" class="btn btn-outline hidden">Log out</button>
+    </header>
+    <main id="main" class="main">
+      <section id="loginView" class="login-wrap">
+        <div class="login-card">
+          <div class="login-icon">K</div>
+          <p class="eyebrow">WELCOME TO</p>
+          <h1>Kids-Ville CBT</h1>
+          <p class="muted">Sign in to continue to your examination portal.</p>
+          <form id="loginForm">
+            <label>Sign in as
+              <select id="loginType">
+                <option value="student">Student</option>
+                <option value="staff">Administrator or teacher</option>
+              </select>
+            </label>
+            <div id="studentLoginFields">
+              <label>Unique student ID<input id="studentLoginId" autocomplete="username" required placeholder="Enter your student ID"></label>
+            </div>
+            <div id="staffLoginFields" class="hidden">
+              <label>Username<input id="username" autocomplete="username" disabled placeholder="Enter your username"></label>
+              <label>Password<input id="password" type="password" autocomplete="current-password" disabled placeholder="Enter your password"></label>
+            </div>
+            <button class="btn btn-primary full" type="submit">Sign in</button>
+            <p id="loginError" class="error"></p>
+          </form>
+          <section id="connectionSettingsArea" class="connection-settings hidden">
+            <p id="deploymentSummary" class="muted"></p>
+            <button id="showConnectionSettings" class="btn btn-outline full" type="button">School server connection</button>
+            <form id="deploymentForm" class="hidden">
+              <label>Setup mode
+                <select id="deploymentMode">
+                  <option value="host">This computer hosts school data</option>
+                  <option value="client">Connect to the school's host computer</option>
+                </select>
+              </label>
+              <label id="deploymentServerUrlField">Secure school server address
+                <input id="deploymentServerUrl" type="url" value="https://cbt.school.local" placeholder="https://cbt.school.local">
+              </label>
+              <p class="muted">Use the same secure host address on every client. Host mode keeps this computer's existing database; client mode uses the host's records.</p>
+              <button class="btn btn-primary full" type="submit">Save and restart</button>
+              <p id="deploymentError" class="error"></p>
+            </form>
+          </section>
+        </div>
+      </section>
+      <section id="dashboardView" class="hidden">
+        <div class="welcome-row"><div><p class="eyebrow" id="roleLabel">DASHBOARD</p><h1 id="welcomeTitle">Welcome</h1><p class="muted" id="welcomeSubtitle"></p></div><span class="role-pill" id="rolePill"></span></div>
+        <div id="stats" class="stats-grid"></div>
+        <div id="content" class="content-grid"></div>
+      </section>
+    </main>
+    <div id="toast" class="toast hidden"></div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
