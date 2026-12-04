@@ -728,6 +728,90 @@ function updatePanel() {
       <button id="disableUpdates" class="btn btn-outline">Disable Automatic Updates</button>
     </div>`,true);
 }
+function bindLoginUpdatePanel() {
+  if(!window.kidsvilleDesktop?.getUpdateState)return;
+  const area=$("loginUpdateArea");
+  const message=$("loginUpdateMessage");
+  const version=$("loginUpdateVersion");
+  const detail=$("loginUpdateDetail");
+  const progress=$("loginUpdateProgress");
+  const action=$("loginUpdateAction");
+  const retry=$("loginUpdateRetry");
+  let latestState={};
+
+  const render=state=>{
+    if(!state||state.error&&state.status===undefined)return;
+    latestState=state;
+    const hasUpdate=Boolean(state.updateAvailable||state.downloaded);
+    const visible=["checking","available","downloading","downloaded","install-deferred","installing","error"].includes(state.status);
+    area.classList.toggle("hidden",!visible);
+    version.textContent=hasUpdate&&state.latestVersion?`v${state.latestVersion}`:"";
+    progress.value=Number(state.progress)||0;
+    progress.classList.toggle("hidden",state.status!=="downloading");
+    action.classList.add("hidden");
+    action.disabled=false;
+    retry.classList.add("hidden");
+
+    if(state.status==="checking"){
+      message.textContent="Checking for software updates...";
+      detail.textContent="You can continue to sign in while this check runs.";
+    }else if(state.status==="available"){
+      message.textContent=`Version ${state.latestVersion} is available.`;
+      detail.textContent=state.releaseNotes||"Download the update now or continue to sign in.";
+      action.textContent="Update Now";
+      action.classList.remove("hidden");
+    }else if(state.status==="downloading"){
+      message.textContent=`Downloading version ${state.latestVersion}...`;
+      detail.textContent=`${Number(state.progress)||0}% downloaded. You can continue to sign in.`;
+    }else if(state.status==="downloaded"){
+      message.textContent=`Version ${state.latestVersion} is ready to install.`;
+      detail.textContent="The application will restart to complete the update.";
+      action.textContent="Install and Restart";
+      action.classList.remove("hidden");
+    }else if(state.status==="install-deferred"){
+      message.textContent="The update is ready; installation is waiting for the examination to finish.";
+      detail.textContent=state.error||"The active examination will not be interrupted.";
+    }else if(state.status==="installing"){
+      message.textContent="Restarting to install the update...";
+      detail.textContent="The login screen will be available after the update.";
+      action.textContent="Installing...";
+      action.disabled=true;
+      action.classList.remove("hidden");
+    }else if(state.status==="error"){
+      message.textContent=hasUpdate?"The update could not be completed.":"Update checking is temporarily unavailable.";
+      detail.textContent=state.error||"You can continue using the application and try again later.";
+      retry.textContent=hasUpdate?"Retry download":"Retry check";
+      retry.classList.remove("hidden");
+      if(hasUpdate){
+        action.textContent="Update Now";
+        action.classList.remove("hidden");
+      }
+    }
+  };
+
+  window.kidsvilleDesktop.onUpdateState(render);
+  window.kidsvilleDesktop.getUpdateState().then(render).catch(()=>{});
+  action.addEventListener("click",async()=>{
+    action.disabled=true;
+    try{
+      if(latestState.downloaded)await window.kidsvilleDesktop.installUpdate();
+      else await window.kidsvilleDesktop.downloadUpdate();
+    }finally{
+      action.disabled=false;
+      window.kidsvilleDesktop.getUpdateState().then(render).catch(()=>{});
+    }
+  });
+  retry.addEventListener("click",async()=>{
+    retry.disabled=true;
+    try{
+      if(latestState.updateAvailable)await window.kidsvilleDesktop.downloadUpdate();
+      else await window.kidsvilleDesktop.checkForUpdates();
+    }finally{
+      retry.disabled=false;
+      window.kidsvilleDesktop.getUpdateState().then(render).catch(()=>{});
+    }
+  });
+}
 function bindUpdatePanel() {
   if(!window.kidsvilleDesktop?.getUpdateState)return;
   const render=state=>{
@@ -1022,6 +1106,7 @@ if(window.kidsvilleDesktop){
   });
 }
 (async()=>{
+  bindLoginUpdatePanel();
   startConnectionMonitor();
   if(token) await restoreSession();
   else showLogin();

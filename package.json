@@ -1,6 +1,6 @@
 {
   "name": "kids-ville-cbt",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Kids-Ville Academy Computer Based Testing System",
   "main": "electron/main.js",
   "scripts": {

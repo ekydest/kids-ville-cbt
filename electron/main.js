@@ -6,6 +6,7 @@ const { pathToFileURL } = require("url");
 const packageMetadata = require("../package.json");
 const { normalizeCloudApiUrl } = require("./cloud-api-url");
 const { createExamOutbox } = require("./exam-outbox");
+const { createUpdateController } = require("./update-controller");
 
 let mainWindow;
 let activeExamination = false;
@@ -44,7 +45,8 @@ const updateState = {
   lastSuccessfulUpdate: null,
   releaseNotes: "",
   error: "",
-  automatic: updateSettings.automatic !== false
+  automatic: updateSettings.automatic !== false,
+  installDeferred: false
 };
 
 function saveUpdateSettings() {
@@ -56,19 +58,16 @@ function sendUpdateState() {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("update-state", { ...updateState });
 }
 
-function safeCheckForUpdate() {
-  if (!app.isPackaged || updateState.checking || updateState.downloading || updateState.downloaded) return;
-  updateState.checking = true;
-  updateState.status = "checking";
-  updateState.error = "";
-  sendUpdateState();
-  autoUpdater.checkForUpdates().catch((error) => {
-    updateState.checking = false;
-    updateState.status = "error";
-    updateState.error = error.message || "Update check failed.";
-    sendUpdateState();
-  });
-}
+autoUpdater.autoDownload = false;
+autoUpdater.autoInstallOnAppQuit = true;
+autoUpdater.allowPrerelease = false;
+const updateController = createUpdateController({
+  autoUpdater,
+  isPackaged: app.isPackaged,
+  sendState: sendUpdateState,
+  isExaminationActive: () => activeExamination,
+  state: updateState
+});
 
 async function isAdministratorRequest(event, token) {
   return await getAuthenticatedRole(event, token) === "admin";
@@ -164,99 +163,23 @@ function createWindow() {
 app.whenReady().then(() => {
   createWindow();
 
-  autoUpdater.autoDownload = false;
-  autoUpdater.autoInstallOnAppQuit = true;
-  autoUpdater.allowPrerelease = false;
-  autoUpdater.on("checking-for-update", () => {
-    updateState.checking = true;
-    updateState.status = "checking";
-    updateState.lastCheck = new Date().toISOString();
-    sendUpdateState();
-  });
-  autoUpdater.on("update-available", (info) => {
-    updateState.checking = false;
-    updateState.updateAvailable = true;
-    updateState.latestVersion = info.version;
-    updateState.releaseNotes = typeof info.releaseNotes === "string" ? info.releaseNotes : "";
-    updateState.status = "available";
-    sendUpdateState();
-    if (updateState.automatic) {
-      updateState.downloading = true;
-      updateState.status = "downloading";
-      sendUpdateState();
-      autoUpdater.downloadUpdate().catch((error) => {
-        updateState.downloading = false;
-        updateState.status = "error";
-        updateState.error = error.message || "Update download failed.";
-        sendUpdateState();
-      });
-    }
-  });
-  autoUpdater.on("update-not-available", (info) => {
-    updateState.checking = false;
-    updateState.updateAvailable = false;
-    updateState.latestVersion = info?.version || updateState.currentVersion;
-    updateState.status = "not-available";
-    updateState.lastCheck = new Date().toISOString();
-    sendUpdateState();
-  });
-  autoUpdater.on("download-progress", (progress) => {
-    updateState.progress = Math.round(progress.percent || 0);
-    sendUpdateState();
-  });
-  autoUpdater.on("update-downloaded", (info) => {
-    updateState.downloading = false;
-    updateState.downloaded = true;
-    updateState.status = "downloaded";
-    updateState.lastSuccessfulUpdate = new Date().toISOString();
-    updateState.progress = 100;
-    updateState.latestVersion = info.version;
-    sendUpdateState();
-  });
-  autoUpdater.on("error", (error) => {
-    updateState.checking = false;
-    updateState.downloading = false;
-    updateState.status = "error";
-    updateState.error = error.message || "Update error.";
-    sendUpdateState();
-  });
-
-  ipcMain.handle("updates:get-state", async (event, token) => {
-    if (!await isAdministratorRequest(event, token)) return { error: "Administrator access is required." };
+  ipcMain.handle("updates:get-state", (event) => {
+    if (!isTrustedRenderer(event)) return { error: "Untrusted application window." };
     return { ...updateState };
   });
-  ipcMain.handle("updates:check", async (event, token) => {
-    if (!await isAdministratorRequest(event, token)) return { error: "Administrator access is required." };
-    if (!app.isPackaged) {
-      updateState.status = "development";
-      updateState.error = "Updates are available only in an installed production build.";
-      sendUpdateState();
-      return { ...updateState };
-    }
-    safeCheckForUpdate();
+  ipcMain.handle("updates:check", (event) => {
+    if (!isTrustedRenderer(event)) return { error: "Untrusted application window." };
+    updateController.check();
     return { ...updateState };
   });
-  ipcMain.handle("updates:download", async (event, token) => {
-    if (!await isAdministratorRequest(event, token)) return { error: "Administrator access is required." };
-    if (!updateState.updateAvailable) return { ...updateState };
-    if (updateState.downloaded || updateState.downloading) return { ...updateState };
-    updateState.downloading = true;
-    updateState.status = "downloading";
-    sendUpdateState();
-    try { await autoUpdater.downloadUpdate(); } catch (error) {
-      updateState.downloading = false;
-      updateState.status = "error";
-      updateState.error = error.message || "Update download failed.";
-      sendUpdateState();
-    }
+  ipcMain.handle("updates:download", async (event) => {
+    if (!isTrustedRenderer(event)) return { error: "Untrusted application window." };
+    await updateController.download();
     return { ...updateState };
   });
-  ipcMain.handle("updates:install", async (event, token) => {
-    if (!await isAdministratorRequest(event, token)) return { ok: false, error: "Administrator access is required." };
-    if (!updateState.downloaded) return { ok: false, error: "No downloaded update is ready." };
-    if (activeExamination) return { ok: false, error: "An examination is active. Installation is blocked until it ends." };
-    setImmediate(() => autoUpdater.quitAndInstall(false, true));
-    return { ok: true };
+  ipcMain.handle("updates:install", (event) => {
+    if (!isTrustedRenderer(event)) return { ok: false, error: "Untrusted application window." };
+    return updateController.install();
   });
   ipcMain.handle("updates:set-automatic", async (event, enabled, token) => {
     if (!await isAdministratorRequest(event, token)) return { error: "Administrator access is required." };
@@ -307,11 +230,11 @@ app.whenReady().then(() => {
     if (!isTrustedRenderer(event)) return;
     if (!active) {
       activeExamination = false;
-      autoUpdater.autoInstallOnAppQuit = true;
+      updateController.setExaminationActive(false);
       return;
     }
     activeExamination = true;
-    autoUpdater.autoInstallOnAppQuit = false;
+    updateController.setExaminationActive(true);
     if (await getAuthenticatedRole(event, token) !== "student") return;
     try {
       const response = await net.fetch(new URL("/api/attempts/active", serverUrl), {
@@ -320,20 +243,20 @@ app.whenReady().then(() => {
       if (!response.ok) return;
       const result = await response.json();
       activeExamination = Boolean(result.active);
+      updateController.setExaminationActive(activeExamination);
     } catch (_) {
       if (active) activeExamination = true;
     }
-    autoUpdater.autoInstallOnAppQuit = !activeExamination;
   });
-  ipcMain.on("network-online", () => { if (updateState.automatic) safeCheckForUpdate(); });
+  ipcMain.on("network-online", () => updateController.check());
 
   if (app.isPackaged) {
     let wasOnline = net.isOnline();
-    setTimeout(safeCheckForUpdate, 8000);
-    setInterval(() => { if (updateState.automatic) safeCheckForUpdate(); }, 30 * 60 * 1000);
+    updateController.check();
+    setInterval(() => updateController.check(), 30 * 60 * 1000);
     setInterval(() => {
       const online = net.isOnline();
-      if (online && !wasOnline && updateState.automatic) safeCheckForUpdate();
+      if (online && !wasOnline) updateController.check();
       wasOnline = online;
     }, 5000);
   }

@@ -10,3 +10,11 @@
 .connection[data-state="connecting"],.connection[data-state="submission-pending"]{color:#a96b00}
 .connection[data-state="connection-lost"]{color:var(--red)}
 .sync-status{font-weight:700}
+.login-update{margin-top:22px;padding:17px;border:1px solid #d9e3ef;border-left:4px solid var(--blue2);border-radius:11px;background:#f8fbff}
+.login-update-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:14px}
+.login-update .eyebrow{margin-bottom:5px}
+.login-update-message{margin:0;font-size:14px;font-weight:700;line-height:1.45}
+.login-update-version{flex:none;padding:5px 8px;border-radius:6px;background:#e8f1fc;color:var(--blue);font-size:12px}
+.login-update-progress{display:block;width:100%;height:8px;margin-top:14px;accent-color:var(--blue2)}
+.login-update-detail{margin:8px 0 0;font-size:12px}
+.login-update-actions{margin-top:13px}

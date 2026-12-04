@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https:">
   <title>Kids-Ville Academy | CBT</title>
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <div id="app">
@@ -54,6 +54,21 @@
               <p id="deploymentError" class="error"></p>
             </form>
           </section>
+          <section id="loginUpdateArea" class="login-update hidden" aria-live="polite">
+            <div class="login-update-heading">
+              <div>
+                <p class="eyebrow">SOFTWARE UPDATE</p>
+                <p id="loginUpdateMessage" class="login-update-message"></p>
+              </div>
+              <strong id="loginUpdateVersion" class="login-update-version"></strong>
+            </div>
+            <progress id="loginUpdateProgress" class="login-update-progress hidden" max="100" value="0"></progress>
+            <p id="loginUpdateDetail" class="muted login-update-detail"></p>
+            <div class="actions login-update-actions">
+              <button id="loginUpdateAction" class="btn btn-primary hidden" type="button"></button>
+              <button id="loginUpdateRetry" class="btn btn-outline hidden" type="button">Retry check</button>
+            </div>
+          </section>
         </div>
       </section>
       <section id="dashboardView" class="hidden">
@@ -76,6 +91,6 @@
       </form>
     </dialog>
   </div>
-  <script src="/app.js"></script>
+  <script src="./app.js"></script>
 </body>
 </html>
