@@ -8,3 +8,6 @@ data/
 npm-install-log.txt
 *.dump
 *.dump.gz
+.neon
+
+migration-dry-run-report.txt

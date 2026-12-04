@@ -2,13 +2,36 @@ require("dotenv").config();
 
 const fs = require("fs");
 const path = require("path");
+const { Pool } = require("pg");
 const { pool } = require("./db");
 
 const MIGRATIONS_DIR = path.join(__dirname, "migrations");
 const MIGRATION_LOCK = 781204911;
+const migrationConnectionString = process.env.MIGRATION_DATABASE_URL || process.env.DATABASE_URL;
+const migrationHost = new URL(migrationConnectionString).hostname;
+
+if (migrationHost.includes("-pooler")) {
+  throw new Error("MIGRATION_DATABASE_URL must use a direct PostgreSQL connection, not a pooled connection.");
+}
+
+const migrationPool = new Pool({
+  connectionString: migrationConnectionString,
+  max: 1,
+  connectionTimeoutMillis: 10000,
+  idleTimeoutMillis: 30000,
+  ssl: process.env.NODE_ENV === "production"
+    ? { rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED !== "false" }
+    : undefined
+});
+let migrationPoolEndPromise;
+
+function closeMigrationPool() {
+  if (!migrationPoolEndPromise) migrationPoolEndPromise = migrationPool.end();
+  return migrationPoolEndPromise;
+}
 
 async function runMigrations() {
-  const client = await pool.connect();
+  const client = await migrationPool.connect();
   let locked = false;
   try {
     await client.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK]);
@@ -50,12 +73,16 @@ async function runMigrations() {
 
 if (require.main === module) {
   runMigrations()
-    .then(() => pool.end())
+    .then(async () => {
+      await closeMigrationPool();
+      await pool.end();
+    })
     .catch(async (error) => {
       console.error("Database migration failed:", error.message);
+      await closeMigrationPool();
       await pool.end();
       process.exitCode = 1;
     });
 }
 
-module.exports = { runMigrations };
+module.exports = { runMigrations, closeMigrationPool };

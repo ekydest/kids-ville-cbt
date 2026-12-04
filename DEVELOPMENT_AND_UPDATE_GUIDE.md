@@ -26,12 +26,15 @@ The Blueprint generates `JWT_SECRET` in Render's secret environment and wires `D
 
 | Variable | Purpose |
 | --- | --- |
-| `DATABASE_URL` | Managed PostgreSQL connection string; Render references the private internal URL. |
+| `DATABASE_URL` | Managed PostgreSQL connection string; Render references the private internal URL. Use Neon’s pooled URL for API traffic where appropriate. |
+| `MIGRATION_DATABASE_URL` | Optional direct, non-pooled PostgreSQL URL for migrations. Required when Neon’s pooled URL is used for `DATABASE_URL`; the hostname must not contain `-pooler`. |
 | `JWT_SECRET` | Random secret of at least 32 characters; Render generates it and stores it server-side. |
 | `NODE_ENV` | Set to `production`. |
 | `PORT` | Supplied automatically by Render. |
 | `PG_POOL_MAX` | Maximum connections per API instance; the template sets `20`. |
 | `PG_SSL_REJECT_UNAUTHORIZED` | Defaults to `true`; set to `false` only for Render's private internal DB endpoint with its self-signed TLS certificate. |
+
+For Neon, set `DATABASE_URL` to the pooled connection string and `MIGRATION_DATABASE_URL` to the direct connection string. Keep both in the backend host's secret environment, and leave `PG_SSL_REJECT_UNAUTHORIZED=true`. The migration runner uses the direct URL because it takes a session-level advisory lock; it will refuse a pooled migration URL. On Render's existing private database, the current direct `DATABASE_URL` continues to work without `MIGRATION_DATABASE_URL`.
 
 Do not add production credentials to `.env.example`, GitHub variables, or Electron build settings. Render paid Postgres continuously creates backups and supports point-in-time recovery; the available recovery window depends on the Render workspace plan. Use a paid Postgres plan for production. The API writes JSON startup/error logs to standard output; Render retains and surfaces these in the service logs. Configure Render email/notification alerts for failed deploys and service incidents, and monitor `/health` and database recovery status.
 
@@ -60,41 +63,24 @@ npm.cmd run api
 
 Local development may use a local PostgreSQL service, but installed clients must always be configured with the deployed public HTTPS API origin.
 
-## 3. Migrate existing school records safely
+## 3. Reconcile existing school records safely
 
-Choose the SQLite database that contains the authoritative school records. Stop the old application and make a separate backup before migration. If different standalone computers have different SQLite databases, the importer does not guess how to merge conflicting accounts or results; reconcile those records separately and select one clean source database.
+Do not select one SQLite database as authoritative merely because it is newer, larger, or on the host computer. Stop writes and make verified, separate backups of the development, installed-app, and legacy sources before planning any migration. Keep the originals unchanged.
 
-For source development, the default file is `data\kidsville-cbt.sqlite`. A packaged legacy Electron install normally stores it at `%APPDATA%\kids-ville-cbt\kidsville-cbt.sqlite`.
-
-The Render Blueprint is for a **new, empty** database. Let the deployed API apply schema migrations before importing. If the destination already has any school records, stop: the importer is intentionally designed to refuse a populated target. For a database that already contains production data, do not re-run the importer or replace its `DATABASE_URL`; first create and verify a database backup, then plan a separate, reviewed migration.
-
-To import an authoritative SQLite file into the new Render database, allow only the administrator workstation's current public IP temporarily in the database's external-access allowlist. Copy the external TLS connection string from Render's Connect panel into a process-local `DATABASE_URL` (do not save it in project files), then run:
+The reconciliation command is read-only by default and supports multiple source databases:
 
 ```powershell
-try {
-    $env:DATABASE_URL = Read-Host "Paste the Render external PostgreSQL URL"
-    npm.cmd run db:import-sqlite -- --file "C:\path\to\kidsville-cbt.sqlite"
-    if ($LASTEXITCODE -ne 0) { throw "SQLite import failed." }
-} finally {
-    Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
-}
+node scripts/import-sqlite-to-postgres.js `
+    --source "development=C:\path\development.sqlite" `
+    --source "installed=C:\path\installed.sqlite" `
+    --source "legacy=C:\path\legacy.sqlite"
 ```
 
-Remove the temporary external IP allowlist entry immediately after the import. The API continues to use its private internal connection. Keep the original SQLite file and a separate backup unchanged until account, question, attempt, answer, and result counts have been compared.
+It reports integrity checks, table counts, declared foreign-key failures, cross-source ID collisions, question duplicate candidates, and user/profile conflict counts. It does not expose record contents or account identifiers. Passwords, hashes, tokens, and other secret-like fields are excluded from any staged payload. Matching names or numeric IDs never cause an automatic merge.
 
-The import command:
+The optional `--stage` mode writes only sanitized records and provenance to the `migration_*` tables on a dedicated isolated Neon branch. It requires `RECONCILIATION_DATABASE_URL`, `RECONCILIATION_BRANCH_ID`, and `PRODUCTION_NEON_BRANCH_ID`, and refuses identical branch IDs or a reconciliation URL equal to the runtime/migration URL. Before opening a staging transaction, it reads Neon’s server-reported `neon.branch_id` from the active connection and requires an exact match with the approved staging branch; missing identity, mismatches, and the production branch fail closed. Staging is not a canonical data import and does not modify user, exam, question, attempt, answer, or result tables.
 
-- Requires all expected tables in the source SQLite file and a migrated PostgreSQL schema.
-- Refuses to run if any destination school-data table already contains records.
-- Imports records in foreign-key order inside a single PostgreSQL transaction.
-- Preserves primary keys, account password hashes, student ID sequences, examinations, attempts, answers, scores, and security events.
-- Resets PostgreSQL identity sequences to the imported maximum IDs.
-- Opens SQLite read-only and does not change or remove the source file.
-
-The importer intentionally does not copy active login sessions. Everyone must sign in again after cutover. Old student records created by the previous app have random password hashes that students were not given; set a new password for each affected student using the administrator's **Set password** action. New student accounts now require an initial password when created.
-Imported staff password hashes are preserved; change any default or previously shared administrator/teacher passwords immediately after cutover.
-
-Do not run the importer a second time against a populated destination. Take a PostgreSQL backup before any subsequent data operations.
+**Do not run `--stage`, apply migration `003`, import records, or change the Render database binding until separately approved.** The current staging design does not yet implement canonical imports; reviewed mappings, legacy relationship adapters, a canonical action journal, and a production rollback plan are prerequisites. See [DATA_RECONCILIATION_ARCHITECTURE.md](./DATA_RECONCILIATION_ARCHITECTURE.md) for the architecture and future Neon/Render cutover steps.
 
 ## 4. Configure and install Electron clients
 

@@ -1,122 +1,105 @@
 require("dotenv").config();
 
-const path = require("path");
-const Database = require("better-sqlite3");
-const db = require("../server/db");
+const {
+  inspectSources,
+  rollbackStagedBatch,
+  stageToPostgres
+} = require("./sqlite-reconciliation");
 
-const TABLES = [
-  "classes",
-  "subjects",
-  "academic_sessions",
-  "users",
-  "assignments",
-  "exams",
-  "questions",
-  "attempts",
-  "answers",
-  "security_events",
-  "student_id_sequences",
-  "student_id_records"
-];
-const ID_TABLES = [
-  "classes",
-  "subjects",
-  "academic_sessions",
-  "users",
-  "assignments",
-  "exams",
-  "questions",
-  "attempts",
-  "answers",
-  "security_events"
-];
-const DATE_COLUMNS = new Set([
-  "created_at",
-  "student_id_generated_at",
-  "start_at",
-  "close_at",
-  "started_at",
-  "deadline_at",
-  "submitted_at",
-  "updated_at",
-  "generated_at"
-]);
+function parseArguments(args) {
+  const sources = [];
+  let stage = false;
+  let dryRun = false;
+  let rollbackBatchId = null;
 
-function sourcePath() {
-  const index = process.argv.indexOf("--file");
-  return path.resolve(index >= 0 ? process.argv[index + 1] : path.join(__dirname, "..", "data", "kidsville-cbt.sqlite"));
-}
-
-async function importDatabase() {
-  const filename = sourcePath();
-  const sqlite = new Database(filename, { readonly: true, fileMustExist: true });
-  try {
-    const sourceTables = new Set(
-      sqlite.prepare("SELECT name FROM sqlite_master WHERE type='table'").pluck().all()
-    );
-    const missing = TABLES.filter((table) => !sourceTables.has(table));
-    if (missing.length) {
-      throw new Error(`SQLite database is missing tables: ${missing.join(", ")}. Open it with the latest legacy app and retry.`);
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index];
+    if (argument === "--source") {
+      const value = args[index + 1];
+      if (!value) throw new Error("--source requires a value in key=path format.");
+      const separator = value.indexOf("=");
+      if (separator <= 0 || separator === value.length - 1) {
+        throw new Error("--source requires a value in key=path format.");
+      }
+      sources.push({ key: value.slice(0, separator), path: value.slice(separator + 1) });
+      index += 1;
+    } else if (argument === "--stage") {
+      stage = true;
+    } else if (argument === "--dry-run") {
+      dryRun = true;
+    } else if (argument === "--rollback-batch") {
+      rollbackBatchId = args[index + 1];
+      if (!rollbackBatchId) throw new Error("--rollback-batch requires a batch ID.");
+      index += 1;
+    } else if (argument === "--help" || argument === "-h") {
+      return { help: true, sources, stage, dryRun, rollbackBatchId };
+    } else {
+      throw new Error(`Unknown argument: ${argument}`);
     }
-
-    await db.transaction(async (client) => {
-      const migration = await client.query("SELECT 1 FROM schema_migrations WHERE version=1");
-      if (!migration.rowCount) throw new Error("PostgreSQL schema is not migrated. Run npm run db:migrate first.");
-      const targetTables = [...TABLES, "auth_sessions"];
-      for (const table of targetTables) {
-        const count = await client.query(`SELECT COUNT(*) AS n FROM "${table}"`);
-        if (Number(count.rows[0].n) !== 0) {
-          throw new Error(`PostgreSQL table "${table}" is not empty. Import only into a new cloud database.`);
-        }
-      }
-
-      const imported = {};
-      for (const table of TABLES) {
-        const sourceColumns = sqlite.prepare(`PRAGMA table_info("${table}")`).all().map((column) => column.name);
-        const destinationResult = await client.query(
-          "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=$1",
-          [table]
-        );
-        const destinationColumns = new Set(destinationResult.rows.map((column) => column.column_name));
-        const columns = sourceColumns.filter((column) => destinationColumns.has(column));
-        if (!columns.length) throw new Error(`No compatible columns found for "${table}".`);
-
-        const rows = sqlite.prepare(`SELECT * FROM "${table}"`).all();
-        imported[table] = rows.length;
-        if (!rows.length) continue;
-        const names = columns.map((column) => `"${column}"`).join(",");
-        const placeholders = columns.map((_, index) => `$${index + 1}`).join(",");
-        const insert = `INSERT INTO "${table}"(${names}) VALUES(${placeholders})`;
-        for (const row of rows) {
-          const values = columns.map((column) => {
-            const value = row[column];
-            return DATE_COLUMNS.has(column) && value === "" ? null : value;
-          });
-          await client.query(insert, values);
-        }
-      }
-
-      for (const table of ID_TABLES) {
-        const maximum = await client.query(`SELECT MAX(id) AS id FROM "${table}"`);
-        const id = Number(maximum.rows[0].id || 0);
-        if (id > 0) {
-          await client.query(
-            "SELECT setval(pg_get_serial_sequence($1,'id'),$2,true)",
-            [table, id]
-          );
-        }
-      }
-      console.log(`Imported ${Object.values(imported).reduce((total, count) => total + count, 0)} records from ${filename}.`);
-      console.log(JSON.stringify(imported));
-    });
-  } finally {
-    sqlite.close();
   }
+
+  if (stage && dryRun) throw new Error("--stage and --dry-run are mutually exclusive.");
+  if (rollbackBatchId && (stage || sources.length || dryRun)) {
+    throw new Error("--rollback-batch cannot be combined with source, stage, or dry-run options.");
+  }
+  if (!rollbackBatchId && !sources.length) {
+    throw new Error("Provide one or more --source arguments, or use --rollback-batch.");
+  }
+  return { sources, stage, dryRun, rollbackBatchId, help: false };
 }
 
-importDatabase()
-  .catch((error) => {
-    console.error("SQLite import failed:", error.message);
-    process.exitCode = 1;
-  })
-  .finally(() => db.pool.end());
+function printHelp() {
+  console.log([
+    "Read-only SQLite reconciliation (default):",
+    "  node scripts/import-sqlite-to-postgres.js --source dev=C:\\path\\dev.sqlite --source legacy=C:\\path\\legacy.sqlite",
+    "",
+    "Stage sanitized records on a dedicated isolated Neon branch:",
+    "  Set RECONCILIATION_DATABASE_URL, RECONCILIATION_BRANCH_ID, and PRODUCTION_NEON_BRANCH_ID.",
+    "  Then add --stage. This writes only migration staging tables, never canonical school tables.",
+    "",
+    "Mark an un-applied staging batch rolled back without deleting its records:",
+    "  node scripts/import-sqlite-to-postgres.js --rollback-batch <batch-id>",
+    "",
+    "Credentials are removed from staged JSON. No user, question, or ID records are automatically merged."
+  ].join("\n"));
+}
+
+async function main(args) {
+  const options = parseArguments(args);
+  if (options.help) {
+    printHelp();
+    return;
+  }
+
+  if (options.rollbackBatchId) {
+    const result = await rollbackStagedBatch(options.rollbackBatchId);
+    console.log(JSON.stringify({ mode: "staging-rollback", ...result }, null, 2));
+    return;
+  }
+
+  const reconciliation = inspectSources(options.sources);
+  if (options.stage) {
+    const staged = await stageToPostgres(reconciliation);
+    console.log(JSON.stringify({
+      mode: "stage",
+      result: "completed",
+      batchId: staged.batchId,
+      batchKey: staged.batchKey,
+      stagedRecordCount: staged.stagedCount,
+      report: reconciliation.report
+    }, null, 2));
+    return;
+  }
+
+  console.log(JSON.stringify({
+    mode: "dry-run",
+    result: "no database writes performed",
+    batchKey: reconciliation.batchKey,
+    report: reconciliation.report
+  }, null, 2));
+}
+
+main(process.argv.slice(2)).catch((error) => {
+  console.error("SQLite reconciliation failed:", error.message);
+  process.exitCode = 1;
+});

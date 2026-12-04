@@ -1,6 +1,6 @@
 {
   "name": "kids-ville-cbt",
-  "version": "1.1.1",
+  "version": "2.0.0",
   "description": "Kids-Ville Academy Computer Based Testing System",
   "main": "electron/main.js",
   "scripts": {
@@ -18,6 +18,10 @@
     "publish:update": "node scripts/validate-release-config.js --publish && electron-builder --win nsis --config electron-builder.config.js --config.win.signAndEditExecutable=false --publish always"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1183.0",
+    "@aws-sdk/s3-request-presigner": "^3.1183.0",
+    "@neon/config": "^1.14.14",
+    "@neon/env": "^2.1.17",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",

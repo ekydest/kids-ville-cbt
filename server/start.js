@@ -1,8 +1,12 @@
-const { runMigrations } = require("./migrate");
+const { runMigrations, closeMigrationPool } = require("./migrate");
 
 runMigrations()
-  .then(() => require("./index"))
-  .catch((error) => {
+  .then(async () => {
+    await closeMigrationPool();
+    require("./index");
+  })
+  .catch(async (error) => {
+    await closeMigrationPool();
     console.error("Could not start the cloud API:", error.message);
     process.exitCode = 1;
   });
