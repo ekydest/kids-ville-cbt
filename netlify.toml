@@ -1,0 +1,3 @@
+[build]
+  command = "echo No frontend build required"
+  publish = "public"

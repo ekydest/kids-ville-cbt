@@ -11,3 +11,6 @@ npm-install-log.txt
 .neon
 
 migration-dry-run-report.txt
+
+# Local Netlify folder
+.netlify
