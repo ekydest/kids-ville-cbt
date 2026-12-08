@@ -9,6 +9,10 @@ contextBridge.exposeInMainWorld("kidsvilleDesktop", {
   getExamOutbox: (userId) => ipcRenderer.invoke("exam-outbox:get", userId),
   enqueueExamOperation: (operation) => ipcRenderer.invoke("exam-outbox:enqueue", operation),
   acknowledgeExamOperation: (userId, operationId) => ipcRenderer.invoke("exam-outbox:acknowledge", userId, operationId),
+  getRejectedExamOperations: (userId) =>
+  ipcRenderer.invoke("exam-outbox:get-rejected", userId),
+rejectExamOperation: (userId, operationId, reason) =>
+  ipcRenderer.invoke("exam-outbox:reject", userId, operationId, reason),
   setExaminationActive: (active, token) => ipcRenderer.send("examination-active", Boolean(active), token),
   getUpdateState: () => ipcRenderer.invoke("updates:get-state"),
   checkForUpdates: () => ipcRenderer.invoke("updates:check"),

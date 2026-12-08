@@ -198,67 +198,129 @@ async function sendExamOperation(operation) {
   return api(`/api/attempts/${operation.attemptId}/submit`,{method:"POST",body:"{}"});
 }
 
+
 async function flushExamOutbox() {
   if (!currentUser || currentUser.role !== "student" || !cloudConnected || flushBlocked) return;
+
   if (flushPromise) {
     flushAgain = true;
     return flushPromise;
   }
+
   flushPromise = (async () => {
     while (true) {
       flushAgain = false;
+
       const operations = await getExamOutbox();
       pendingOperationsCount = operations.length;
+
       if (!operations.length) {
         if (flushAgain) continue;
         setSubmissionStatus("");
         break;
       }
+
       setSubmissionStatus("Submission pending");
+
       const operation = operations[0];
       let result;
+
       try {
         result = await sendExamOperation(operation);
       } catch (error) {
-        if (error.networkError) setCloudConnected(false);
-        else if (error.status === 401) {
+
+        // Archive only answers explicitly rejected because exam time expired.
+        if (
+          operation.type === "answer" &&
+          error.status === 403 &&
+          error.message === "Examination time has expired."
+        ) {
+          const archiveResult = await window.kidsvilleDesktop.rejectExamOperation(
+            currentUser.id,
+            operation.id,
+            error.message
+          );
+
+          if (archiveResult?.error) {
+            throw new Error(archiveResult.error);
+          }
+
+          if (!archiveResult?.rejected) {
+            throw new Error("The rejected answer could not be safely archived.");
+          }
+
+          await updatePendingOperationCount();
+
+          toast("An expired answer was preserved in the encrypted rejection archive. Continuing synchronization.");
+
+          continue;
+        }
+
+        if (error.networkError) {
+          setCloudConnected(false);
+        } else if (error.status === 401) {
           token = "";
           currentUser = null;
           sessionStorage.removeItem("kv_token");
           showLogin();
-          $("loginError").textContent = "Your cloud session expired. Sign in again to sync the encrypted pending responses.";
+
+          $("loginError").textContent =
+            "Your cloud session expired. Sign in again to sync the encrypted pending responses.";
+
           flushBlocked = true;
+
         } else if (error.status && error.status < 500) {
           flushBlocked = true;
-          toast(`Response could not be accepted: ${error.message}. It remains encrypted on this computer.`);
+
+          toast(
+            `Response could not be accepted: ${error.message}. It remains encrypted on this computer.`
+          );
         }
+
         setSubmissionStatus("Submission pending");
         break;
       }
+
       await acknowledgeExamOperation(operation.id);
+
       if (operation.type === "answer" && !pendingOperationsCount) {
-        submissionSuccessUntil=performance.now()+2500;
+        submissionSuccessUntil = performance.now() + 2500;
         setSubmissionStatus("Submission successful");
+
         setTimeout(() => {
-          if (!pendingOperationsCount) setSubmissionStatus("");
-        },2500);
+          if (!pendingOperationsCount) {
+            setSubmissionStatus("");
+          }
+        }, 2500);
       }
-      if (operation.type === "submit") showSubmissionSuccess({ ...result, attempt_id:operation.attemptId });
+
+      if (operation.type === "submit") {
+        showSubmissionSuccess({
+          ...result,
+          attempt_id: operation.attemptId
+        });
+      }
     }
   })();
+
   try {
     await flushPromise;
   } catch (error) {
     setSubmissionStatus("Submission pending");
-    toast(`Pending response queue could not be processed: ${error.message}`);
+
+    toast(
+      `Pending response queue could not be processed: ${error.message}`
+    );
   } finally {
     flushPromise = null;
+
     if (flushAgain && cloudConnected) {
       flushAgain = false;
       void flushExamOutbox();
     }
   }
 }
+
 
 async function refreshActiveAttempt() {
   if (!currentUser || currentUser.role !== "student" || !cloudConnected) return;

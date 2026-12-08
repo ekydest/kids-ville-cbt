@@ -82,3 +82,54 @@ test("rejects malformed or unsupported operations", () => {
     type: "answer"
   }), /Invalid queued answer/);
 });
+
+test("moves rejected operations into the archive without losing them", () => {
+  const { outbox } = createMemoryOutbox();
+
+  const answer = {
+    id: "00000000-0000-4000-8000-000000000007",
+    userId: 7,
+    attemptId: 19,
+    questionId: 5,
+    selectedOption: "C",
+    type: "answer"
+  };
+
+  outbox.enqueue(answer);
+
+  assert.equal(
+    outbox.reject(7, answer.id, "Examination time has expired."),
+    true
+  );
+
+  assert.deepEqual(outbox.getForUser(7), []);
+
+  const rejected = outbox.getRejectedForUser(7);
+
+  assert.equal(rejected.length, 1);
+  assert.deepEqual(rejected[0].operation, answer);
+  assert.equal(rejected[0].reason, "Examination time has expired.");
+  assert.ok(rejected[0].rejectedAt);
+});
+
+test("reads existing legacy encrypted queues without losing operations", () => {
+  const { outbox, files, filePath } = createMemoryOutbox();
+
+  const answer = {
+    id: "00000000-0000-4000-8000-000000000008",
+    userId: 7,
+    attemptId: 19,
+    questionId: 6,
+    selectedOption: "B",
+    type: "answer"
+  };
+
+  // Simulate the original encrypted array format.
+  const legacyJson = JSON.stringify([answer]);
+  const encrypted = Buffer.from(legacyJson).toString("base64");
+
+  files.set(filePath, Buffer.from(encrypted));
+
+  assert.deepEqual(outbox.getForUser(7), [answer]);
+  assert.deepEqual(outbox.getRejectedForUser(7), []);
+});

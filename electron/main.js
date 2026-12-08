@@ -197,35 +197,81 @@ app.whenReady().then(() => {
     if (!isTrustedRenderer(event)) return { error: "Untrusted application window." };
     return saveDeploymentConfig(value);
   });
+
   ipcMain.handle("exam-outbox:get", (event, userId) => {
     if (!isTrustedRenderer(event)) return { error: "Untrusted application window." };
+
     try {
       const id = Number(userId);
-      if (!Number.isSafeInteger(id) || id < 1) throw new Error("Invalid account.");
+      if (!Number.isSafeInteger(id) || id < 1) {
+        throw new Error("Invalid account.");
+      }
+
       return { operations: examOutbox.getForUser(id) };
     } catch (error) {
       return { error: error.message };
     }
   });
+
   ipcMain.handle("exam-outbox:enqueue", (event, value) => {
     if (!isTrustedRenderer(event)) return { error: "Untrusted application window." };
+
     try {
       return { ok: true, id: examOutbox.enqueue(value) };
     } catch (error) {
       return { error: error.message };
     }
   });
+
   ipcMain.handle("exam-outbox:acknowledge", (event, userId, operationId) => {
     if (!isTrustedRenderer(event)) return { error: "Untrusted application window." };
+
     try {
       const id = Number(userId);
-      if (!Number.isSafeInteger(id) || id < 1) throw new Error("Invalid account.");
+      if (!Number.isSafeInteger(id) || id < 1) {
+        throw new Error("Invalid account.");
+      }
+
       examOutbox.acknowledge(id, operationId);
       return { ok: true };
     } catch (error) {
       return { error: error.message };
     }
   });
+
+  ipcMain.handle("exam-outbox:get-rejected", (event, userId) => {
+    if (!isTrustedRenderer(event)) return { error: "Untrusted application window." };
+
+    try {
+      const id = Number(userId);
+      if (!Number.isSafeInteger(id) || id < 1) {
+        throw new Error("Invalid account.");
+      }
+
+      return { rejected: examOutbox.getRejectedForUser(id) };
+    } catch (error) {
+      return { error: error.message };
+    }
+  });
+
+  ipcMain.handle("exam-outbox:reject", (event, userId, operationId, reason) => {
+    if (!isTrustedRenderer(event)) return { error: "Untrusted application window." };
+
+    try {
+      const id = Number(userId);
+      if (!Number.isSafeInteger(id) || id < 1) {
+        throw new Error("Invalid account.");
+      }
+
+      return {
+        ok: true,
+        rejected: examOutbox.reject(id, operationId, reason)
+      };
+    } catch (error) {
+      return { error: error.message };
+    }
+  });
+
   ipcMain.on("examination-active", async (event, active, token) => {
     if (!isTrustedRenderer(event)) return;
     if (!active) {
